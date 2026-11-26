@@ -68,6 +68,10 @@ struct RouteBMissionConfig {
     unsigned int link_seed = 20261123;
     double maximum_range_aoi_s = 3.5;
     double curve_sample_interval_s = 5.0;
+    Eigen::Vector2d plant_wind_disturbance_mps2 = Eigen::Vector2d::Zero();
+    double range_positive_bias_m = 0.0;
+    std::map<NodeId, Eigen::Vector2d> beacon_truth_offsets_m;
+    std::optional<RangeMeasurementScope> range_measurement_scope;
 };
 
 struct RouteBCoverageSample {
@@ -992,6 +996,12 @@ inline RouteBMissionComparison runTwoRegimeMissionComparison(
         out_acfg.coverage_footprint_kind = CoverageFootprintKind::ForwardSector;
         out_acfg.coverage_half_angle_rad = M_PI / 3.0;
         out_acfg.maximum_yaw_rate_radps = mcfg.max_yaw_rate_radps;
+        out_acfg.plant_wind_disturbance_mps2 = mcfg.plant_wind_disturbance_mps2;
+        out_acfg.range_positive_bias_m = mcfg.range_positive_bias_m;
+        out_acfg.beacon_truth_offsets_m = mcfg.beacon_truth_offsets_m;
+        if (mcfg.range_measurement_scope.has_value()) {
+            out_acfg.range_measurement_scope = *mcfg.range_measurement_scope;
+        }
     };
 
     json base_settings;

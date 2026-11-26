@@ -1611,6 +1611,93 @@ json runWave11Validations() {
     return payload;
 }
 
+json runPendingComparisons20261126() {
+    json payload;
+    payload["provenance"] = provenanceHeader("route-b-pending-backfill-20261126", json(20261123));
+
+    // 1. N=6 Converging <-> Dual serial comparisons (4 runs)
+    json cd_serial = json::array();
+    for (const auto& grp : gf::runConvergingDualSerialComparisons()) {
+        std::cout << "[Pending N=6 Serial " << grp.channel_group << "] "
+                  << "p6_to_dl3=" << grp.p6_to_dl3_serial.makespan_s
+                  << "s (ok=" << grp.p6_to_dl3_serial.completed << "), "
+                  << "dl3_to_p6=" << grp.dl3_to_p6_serial.makespan_s
+                  << "s (ok=" << grp.dl3_to_p6_serial.completed << ")" << std::endl;
+        cd_serial.push_back({
+            {"channel_group", grp.channel_group},
+            {"uwb_d_r_m", grp.uwb_d_r_m},
+            {"uwb_sigma0_m", grp.uwb_sigma0_m},
+            {"max_sim_time_s", grp.max_sim_time_s},
+            {"p6_to_dl3_serial", reconfigResultToJson(grp.p6_to_dl3_serial)},
+            {"dl3_to_p6_serial", reconfigResultToJson(grp.dl3_to_p6_serial)},
+        });
+    }
+    payload["converging_dual_serial"] = std::move(cd_serial);
+
+    // 2. Reversible pentagon perturbed fixed-formation controls (2 runs)
+    const auto pf = gf::runPerturbedReversibleFixedControls();
+    std::cout << "[Pending Perturbed Fixed] dual_cov=" << pf.fixed_dual.final_certified_coverage
+              << " single_cov=" << pf.fixed_single.final_certified_coverage << std::endl;
+    const auto dom_pf = gf::buildReversiblePentagonDomainSpec();
+    json beacon_offsets = json::object();
+    for (std::size_t idx = 0; idx < dom_pf.initial_tri.beacon_ids.size(); ++idx) {
+        const gf::NodeId bid = dom_pf.initial_tri.beacon_ids[idx];
+        const double sx = (idx % 2 == 0) ? 0.08 : -0.08;
+        const double sy = (idx < 2) ? 0.06 : -0.06;
+        beacon_offsets[std::to_string(bid)] = json::array({sx, sy});
+    }
+    payload["perturbed_reversible_fixed_controls"] = {
+        {"domain_name", pf.domain_name},
+        {"channel_group", pf.channel_group},
+        {"area_km2", pf.area_km2},
+        {"max_mission_s", 350.0},
+        {"perturbations", {
+            {"plant_wind_disturbance_mps2", json::array({0.10, 0.06})},
+            {"range_positive_bias_m", 0.20},
+            {"beacon_truth_offsets_m", beacon_offsets},
+            {"range_measurement_scope", "AllWithinCutoff"},
+        }},
+        {"fixed_dual", missionArmToJson(pf.fixed_dual)},
+        {"fixed_single", missionArmToJson(pf.fixed_single)},
+    };
+
+    // 3. N=20 M=5 Direct 2x10 -> 2x10 serial under degraded UWB (1 run, cutoff=3800 s)
+    const std::vector<double> b20 = {0.0, 400.0, 800.0, 1200.0, 1600.0};
+    const auto src20 = gf::buildStaggeredTriangulation(
+        b20, {{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, {}, {}, {11, 12, 13, 14, 15, 16, 17, 18, 19, 20}},
+        380.0, 90.0, 100.0, 140.0);
+    const auto dst20 = gf::buildStaggeredTriangulation(
+        b20, {{}, {10, 9, 8, 7, 6, 5, 4, 3, 2, 1}, {20, 19, 18, 17, 16, 15, 14, 13, 12, 11}, {}},
+        380.0, 90.0, 100.0, 140.0);
+    const auto [moves20, matched_dst20] = gf::planDirectMatchedTransfer(src20, dst20);
+    gf::RouteBPipelinedConfig scfg20;
+    scfg20.serial_mode = true;
+    scfg20.v_cruise_mps = 15.0;
+    scfg20.accel_mps2 = 2.0;
+    scfg20.d_pipe_m = 60.0;
+    scfg20.d_clear_m = 32.0;
+    scfg20.t_settle_s = 1.0;
+    scfg20.max_sim_time_s = 3800.0;
+    scfg20.uwb_d_r_m = 600.0;
+    scfg20.uwb_sigma0_m = 1.0;
+    scfg20.uwb_d_max_m = 1200.0;
+    const auto ser20 = gf::runClosedLoopReconfiguration(src20, matched_dst20, moves20, scfg20);
+    std::cout << "[Pending Multiscale N=20 M=5 degraded serial] ok=" << ser20.completed
+              << " reason=" << ser20.reason
+              << " makespan=" << ser20.makespan_s
+              << "s wall=" << ser20.wall_clock_s << "s" << std::endl;
+    payload["multiscale_n20_degraded_serial"] = {
+        {"scale_N", 20},
+        {"beacons_M", 5},
+        {"channel_group", "degraded"},
+        {"uwb_d_r_m", 600.0},
+        {"uwb_sigma0_m", 1.0},
+        {"cutoff_s", 3800.0},
+        {"serial", reconfigResultToJson(ser20)},
+    };
+    return payload;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1669,6 +1756,9 @@ int main(int argc, char** argv) {
     }
     if (mode == "all" || mode == "wave11" || mode == "wave11_validations") {
         writeJsonFile(out_dir / "wave11_berth_2d_and_perturbed_search.json", runWave11Validations());
+    }
+    if (mode == "pending_comparisons_20261126") {
+        writeJsonFile(out_dir / "pending_comparisons_20261126.json", runPendingComparisons20261126());
     }
     return 0;
 }

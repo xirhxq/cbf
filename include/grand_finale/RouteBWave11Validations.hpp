@@ -626,4 +626,111 @@ inline ReversibleRoundTripResult runPerturbedReversibleSearchValidation() {
     return rt;
 }
 
+struct PerturbedReversibleFixedControlsResult {
+    std::string domain_name = "reversible_coastal_pentagon";
+    std::string channel_group = "degraded_perturbed";
+    double area_km2 = 0.0;
+    RouteBMissionArmResult fixed_dual;
+    RouteBMissionArmResult fixed_single;
+};
+
+/**
+ * Evaluates fixed two-unit and single-unit baseline searches on the reversible
+ * coastal pentagon under the exact combined perturbations of Wave 11.
+ */
+inline PerturbedReversibleFixedControlsResult runPerturbedReversibleFixedControls() {
+    const auto dom = buildReversiblePentagonDomainSpec();
+
+    RouteBMissionConfig cfg_dual;
+    cfg_dual.domain_name = dom.name;
+    cfg_dual.custom_domain = dom;
+    cfg_dual.patrol_radius_m = 105.0;
+    cfg_dual.v_cruise_mps = 15.0;
+    cfg_dual.accel_mps2 = 2.0;
+    cfg_dual.d_pipe_m = 60.0;
+    cfg_dual.t_fork_s = 15.0;
+    cfg_dual.max_mission_s = 350.0;
+    cfg_dual.uwb_d_r_m = 600.0;
+    cfg_dual.uwb_sigma0_m = 1.0;
+    cfg_dual.uwb_d_max_m = 1200.0;
+    cfg_dual.link_seed = 20261123;
+    cfg_dual.skip_switch_arm = true;
+    cfg_dual.plant_wind_disturbance_mps2 = Eigen::Vector2d(0.10, 0.06);
+    cfg_dual.range_positive_bias_m = 0.20;
+    cfg_dual.range_measurement_scope = RangeMeasurementScope::AllWithinCutoff;
+    for (std::size_t idx = 0; idx < dom.initial_tri.beacon_ids.size(); ++idx) {
+        const NodeId bid = dom.initial_tri.beacon_ids[idx];
+        const double sx = (idx % 2 == 0) ? 0.08 : -0.08;
+        const double sy = (idx < 2) ? 0.06 : -0.06;
+        cfg_dual.beacon_truth_offsets_m[bid] = Eigen::Vector2d(sx, sy);
+    }
+
+    const auto res_dual = runTwoRegimeMissionComparison(cfg_dual);
+
+    auto dom_single_init = dom;
+    std::swap(dom_single_init.initial_tri, dom_single_init.target_tri);
+    RouteBMissionConfig cfg_single = cfg_dual;
+    cfg_single.custom_domain = dom_single_init;
+    const auto res_single = runTwoRegimeMissionComparison(cfg_single);
+
+    PerturbedReversibleFixedControlsResult out;
+    out.domain_name = dom.name;
+    out.channel_group = "degraded_perturbed";
+    out.area_km2 = res_dual.area_m2 / 1.0e6;
+    out.fixed_dual = res_dual.stay;
+    out.fixed_single = res_single.stay;
+    return out;
+}
+
+struct ConvergingDualSerialGroupResult {
+    std::string channel_group;
+    double uwb_d_r_m = 850.0;
+    double uwb_sigma0_m = 0.5;
+    double max_sim_time_s = 2500.0;
+    RouteBPipelinedRunResult p6_to_dl3_serial;
+    RouteBPipelinedRunResult dl3_to_p6_serial;
+};
+
+/**
+ * Evaluates serial closed-loop execution for N=6 converging <-> dual transfers
+ * under both nominal and degraded UWB channels matching TDD-5 parameters.
+ */
+inline std::vector<ConvergingDualSerialGroupResult> runConvergingDualSerialComparisons() {
+    const std::vector<std::tuple<std::string, double, double>> uwb_groups = {
+        {"nominal", 850.0, 0.5},
+        {"degraded", 600.0, 1.0},
+    };
+    const std::vector<double> b4 = {0.0, 400.0, 800.0, 1200.0};
+    const auto p6 = buildPinballTriangulation(3, 400.0, 100.0, 140.0);
+    const auto dl3_b4 = buildStaggeredTriangulation(
+        b4, {{1, 2, 3}, {}, {4, 5, 6}}, 380.0, 90.0, 100.0, 140.0);
+    const auto p6_to_dl3_moves = planLabelledTransfer(p6, dl3_b4);
+    const auto dl3_to_p6_moves = planLabelledTransfer(dl3_b4, p6);
+
+    std::vector<ConvergingDualSerialGroupResult> out;
+    for (const auto& [ch_name, d_r, sig0] : uwb_groups) {
+        RouteBPipelinedConfig cfg;
+        cfg.serial_mode = true;
+        cfg.v_cruise_mps = 14.0;
+        cfg.accel_mps2 = 2.0;
+        cfg.d_pipe_m = 60.0;
+        cfg.d_clear_m = 32.0;
+        cfg.t_settle_s = 1.0;
+        cfg.max_sim_time_s = 2500.0;
+        cfg.uwb_d_r_m = d_r;
+        cfg.uwb_sigma0_m = sig0;
+        cfg.uwb_d_max_m = 1200.0;
+
+        ConvergingDualSerialGroupResult grp;
+        grp.channel_group = ch_name;
+        grp.uwb_d_r_m = d_r;
+        grp.uwb_sigma0_m = sig0;
+        grp.max_sim_time_s = cfg.max_sim_time_s;
+        grp.p6_to_dl3_serial = runClosedLoopReconfiguration(p6, dl3_b4, p6_to_dl3_moves, cfg);
+        grp.dl3_to_p6_serial = runClosedLoopReconfiguration(dl3_b4, p6, dl3_to_p6_moves, cfg);
+        out.push_back(std::move(grp));
+    }
+    return out;
+}
+
 }  // namespace gf
