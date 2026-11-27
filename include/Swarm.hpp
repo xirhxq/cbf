@@ -64,7 +64,8 @@ public:
             const std::optional<CertifiedControlBatch>& controls,
             const std::optional<CertifiedYawRateBatch>& yaw_rates,
             const std::optional<double>& plant_speed_limit_mps,
-            const std::optional<double>& plant_speed_fuse_mps = std::nullopt) {
+            const std::optional<double>& plant_speed_fuse_mps = std::nullopt,
+            bool observe_legacy_grid = true) {
         CertifiedStepResult result;
         if (!std::isfinite(dt) || dt <= 0.0) {
             result.reason = "invalid_step_request";
@@ -142,10 +143,16 @@ public:
         // GridWorld observations belong to the post-ZOH state.  Refresh the
         // shared state before each local map observes the swarm so the local
         // union and centralized truth map use the same positions.
-        observeGridWorldAtCurrentState();
+        if (observe_legacy_grid) {
+            observeGridWorldAtCurrentState();
+            result.updated_truth_cells = updatedGridWorldGroundTruth.size();
+        } else {
+            exchangeData();
+            checkInformationExchange();
+            result.updated_truth_cells = 0;
+        }
         result.advanced = true;
         result.reason = "advanced";
-        result.updated_truth_cells = updatedGridWorldGroundTruth.size();
         return result;
     }
 

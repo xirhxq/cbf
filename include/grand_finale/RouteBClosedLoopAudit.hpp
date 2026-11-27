@@ -32,6 +32,8 @@ struct RouteBClosedLoopAuditSummary {
     double velocity_rmse_mps = 0.0;
     double peak_position_scale_radius_m = 0.0;
     double mean_position_scale_radius_m = 0.0;
+    double peak_velocity_scale_radius_mps = 0.0;
+    double mean_velocity_scale_radius_mps = 0.0;
     double peak_position_covariance_trace_m2 = 0.0;
     double overall_envelope_coverage = 0.0;
     double overall_velocity_envelope_coverage = 0.0;
@@ -42,6 +44,8 @@ struct RouteBClosedLoopAuditSummary {
     std::map<NodeId, double> per_agent_position_rmse_m;
     std::map<NodeId, double> per_agent_velocity_rmse_mps;
     std::map<NodeId, double> per_agent_peak_position_scale_radius_m;
+    std::map<NodeId, double> per_agent_mean_position_scale_radius_m;
+    std::map<NodeId, double> per_agent_peak_velocity_scale_radius_mps;
     std::map<NodeId, double> per_agent_envelope_coverage;
     std::map<NodeId, double> per_agent_velocity_envelope_coverage;
 };
@@ -79,6 +83,8 @@ public:
             vel_sq_err_sum_[id] = 0.0;
             pos_scale_sum_[id] = 0.0;
             pos_scale_peak_[id] = 0.0;
+            vel_scale_sum_[id] = 0.0;
+            vel_scale_peak_[id] = 0.0;
             pos_envelope_hits_[id] = 0;
             vel_envelope_hits_[id] = 0;
             cumulative_abs_yaw_rad_[id] = 0.0;
@@ -147,7 +153,10 @@ public:
             const double pos_trace = detail::positionTrace(snapshot.estimate, id);
             pos_scale_sum_[id] += pos_radius;
             pos_scale_peak_[id] = std::max(pos_scale_peak_[id], pos_radius);
+            vel_scale_sum_[id] += vel_radius;
+            vel_scale_peak_[id] = std::max(vel_scale_peak_[id], vel_radius);
             peak_pos_scale_m_ = std::max(peak_pos_scale_m_, pos_radius);
+            peak_vel_scale_mps_ = std::max(peak_vel_scale_mps_, vel_radius);
             peak_pos_trace_m2_ = std::max(peak_pos_trace_m2_, pos_trace);
             step_max_scale = std::max(step_max_scale, pos_radius);
             step_sum_scale += pos_radius;
@@ -208,6 +217,7 @@ public:
         double total_pos_sq = 0.0;
         double total_vel_sq = 0.0;
         double total_pos_scale = 0.0;
+        double total_vel_scale = 0.0;
         std::size_t total_pos_hits = 0;
         std::size_t total_vel_hits = 0;
         const double n_obs = static_cast<double>(observation_count_);
@@ -219,11 +229,14 @@ public:
             total_pos_sq += pos_sq;
             total_vel_sq += vel_sq;
             total_pos_scale += pos_scale_sum_.at(id);
+            total_vel_scale += vel_scale_sum_.at(id);
             total_pos_hits += pos_hits;
             total_vel_hits += vel_hits;
             summary.per_agent_position_rmse_m[id] = std::sqrt(pos_sq / n_obs);
             summary.per_agent_velocity_rmse_mps[id] = std::sqrt(vel_sq / n_obs);
             summary.per_agent_peak_position_scale_radius_m[id] = pos_scale_peak_.at(id);
+            summary.per_agent_mean_position_scale_radius_m[id] = pos_scale_sum_.at(id) / n_obs;
+            summary.per_agent_peak_velocity_scale_radius_mps[id] = vel_scale_peak_.at(id);
             summary.per_agent_envelope_coverage[id] =
                 static_cast<double>(pos_hits) / n_obs;
             summary.per_agent_velocity_envelope_coverage[id] =
@@ -234,6 +247,8 @@ public:
         summary.velocity_rmse_mps = std::sqrt(total_vel_sq / total_samples);
         summary.peak_position_scale_radius_m = peak_pos_scale_m_;
         summary.mean_position_scale_radius_m = total_pos_scale / total_samples;
+        summary.peak_velocity_scale_radius_mps = peak_vel_scale_mps_;
+        summary.mean_velocity_scale_radius_mps = total_vel_scale / total_samples;
         summary.peak_position_covariance_trace_m2 = peak_pos_trace_m2_;
         summary.overall_envelope_coverage =
             static_cast<double>(total_pos_hits) / total_samples;
@@ -287,6 +302,7 @@ private:
     double max_position_error_m_ = 0.0;
     double max_velocity_error_mps_ = 0.0;
     double peak_pos_scale_m_ = 0.0;
+    double peak_vel_scale_mps_ = 0.0;
     double peak_pos_trace_m2_ = 0.0;
     double last_max_pos_scale_m_ = 0.0;
     double last_mean_pos_scale_m_ = 0.0;
@@ -296,10 +312,62 @@ private:
     std::map<NodeId, double> vel_sq_err_sum_;
     std::map<NodeId, double> pos_scale_sum_;
     std::map<NodeId, double> pos_scale_peak_;
+    std::map<NodeId, double> vel_scale_sum_;
+    std::map<NodeId, double> vel_scale_peak_;
     std::map<NodeId, std::size_t> pos_envelope_hits_;
     std::map<NodeId, std::size_t> vel_envelope_hits_;
     std::map<NodeId, double> prev_yaw_rad_;
     std::map<NodeId, double> cumulative_abs_yaw_rad_;
 };
+
+// Uniform, parameter-free nominal velocity-uncertainty governor (nominal generator ONLY;
+// hard HOCBF rows ±u <= k_v * (v_axis - rho_i ∓ v_hat) remain 100% unchanged).
+// Applies identically to DEKF and Local SCI using only existing physical constants (a_max * dt).
+inline double computeEffectiveNominalSpeedCap(
+    double v_axis_mps,
+    double rho_i_mps,
+    double a_max_mps2 = 4.0,
+    double dt_s = 0.1) {
+    if (!std::isfinite(v_axis_mps) || v_axis_mps <= 0.0) return 0.0;
+    if (!std::isfinite(rho_i_mps) || rho_i_mps <= 0.0) return v_axis_mps;
+    const double step_reserve = std::max(0.0, a_max_mps2 * dt_s);
+    const double raw = v_axis_mps - rho_i_mps - step_reserve;
+    const double feasible_floor = std::min(2.0, std::max(0.0, v_axis_mps - rho_i_mps));
+    return std::clamp(std::max(feasible_floor, raw), 0.0, v_axis_mps);
+}
+
+inline Eigen::Vector2d shapeNominalAccelerationForVelocityCap(
+    const Eigen::Vector2d& u_nom,
+    const Eigen::Vector2d& v_est,
+    double v_axis_mps,
+    double rho_i_mps,
+    double a_max_mps2,
+    double dt_s,
+    double brake_gain = 5.0) {
+    const double v_cap = computeEffectiveNominalSpeedCap(
+        v_axis_mps, rho_i_mps, a_max_mps2, dt_s);
+    Eigen::Vector2d u = u_nom;
+    for (int c = 0; c < 2; ++c) {
+        const double vc = v_est[c];
+        double u_hi = a_max_mps2;
+        if (vc > v_cap) {
+            u_hi = std::max(-a_max_mps2, -brake_gain * (vc - v_cap));
+        } else if (dt_s > 1.0e-9) {
+            u_hi = std::min(a_max_mps2, (v_cap - vc) / dt_s);
+        }
+        double u_lo = -a_max_mps2;
+        if (vc < -v_cap) {
+            u_lo = std::min(a_max_mps2, -brake_gain * (vc + v_cap));
+        } else if (dt_s > 1.0e-9) {
+            u_lo = std::max(-a_max_mps2, (-v_cap - vc) / dt_s);
+        }
+        if (u_lo <= u_hi) {
+            u[c] = std::clamp(u[c], u_lo, u_hi);
+        } else {
+            u[c] = std::clamp(-brake_gain * vc, -a_max_mps2, a_max_mps2);
+        }
+    }
+    return u.cwiseMax(-a_max_mps2).cwiseMin(a_max_mps2);
+}
 
 }  // namespace gf

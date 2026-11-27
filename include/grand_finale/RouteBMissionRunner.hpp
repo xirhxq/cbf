@@ -18,6 +18,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -43,6 +44,7 @@ struct RouteBMissionConfig {
     double sensor_radius_m = 400.0;
     bool dynamic_chain_sweep = false;
     double search_speed_cap_mps = 0.0;
+    bool search_velocity_law_uncapped = false;
     bool record_trajectory_samples = false;
     double trajectory_sample_interval_s = 10.0;
     bool record_mission_snapshots = false;
@@ -109,12 +111,67 @@ struct RouteBGridMetadata {
     std::vector<std::pair<int, int>> valid_rle;
 };
 
+struct RouteBStageSpeedSummary {
+    std::size_t samples = 0;
+    double actual_speed_mean_mps = 0.0;
+    double actual_speed_p50_mps = 0.0;
+    double actual_speed_p95_mps = 0.0;
+    double actual_speed_max_mps = 0.0;
+    double axis_speed_p95_mps = 0.0;
+    double axis_speed_max_mps = 0.0;
+    double desired_speed_mean_mps = 0.0;
+    double desired_speed_p50_mps = 0.0;
+    double desired_speed_p95_mps = 0.0;
+    double desired_speed_max_mps = 0.0;
+    std::size_t desired_clipped_count = 0;
+    std::size_t axis_limit_near_24p5_count = 0;
+    std::size_t axis_limit_near_24p9_count = 0;
+    std::size_t axis_limit_exceed_25p0_count = 0;
+};
+
+struct RouteBMissionSpeedStats {
+    RouteBStageSpeedSummary prefix;
+    RouteBStageSpeedSummary entry;
+    RouteBStageSpeedSummary reconfig;
+    RouteBStageSpeedSummary search;
+};
+
+struct RouteBTimingPercentilesMs {
+    std::size_t samples = 0;
+    double mean_ms = 0.0;
+    double p95_ms = 0.0;
+    double p99_ms = 0.0;
+    double max_ms = 0.0;
+};
+
+struct RouteBOnboardTimingAndCommSummary {
+    std::string estimator_mode;
+    std::string onboard_estimator_accounting;
+    std::size_t mobile_count = 0;
+    std::size_t ticks = 0;
+    RouteBTimingPercentilesMs observe_sector_per_uav_ms;
+    RouteBTimingPercentilesMs guidance_yaw_per_uav_ms;
+    RouteBTimingPercentilesMs estimator_step_total_ms;
+    RouteBTimingPercentilesMs estimator_per_uav_ms;
+    RouteBTimingPercentilesMs hocbf_piqp_per_uav_ms;
+    RouteBTimingPercentilesMs hocbf_piqp_solve_only_per_uav_ms;
+    RouteBTimingPercentilesMs onboard_total_per_uav_ms;
+    RouteBTimingPercentilesMs sim_tick_wall_ms;
+    double packets_per_tick = 0.0;
+    double packets_per_uav_per_tick = 0.0;
+    double accepted_range_updates_per_tick = 0.0;
+    double bytes_per_s = 0.0;
+    double bytes_per_uav_per_s = 0.0;
+};
+
 struct RouteBMissionArmResult {
     std::string arm_name;
     bool reconfig_completed = true;
     std::string status_reason;
     double reconfig_entry_s = 0.0;
     double reconfig_complete_s = 0.0;
+    double reconfig_start_certified_coverage = 0.0;
+    double reconfig_end_certified_coverage = 0.0;
     double final_time_s = 0.0;
     double wall_clock_s = 0.0;
     bool reached_t95 = false;
@@ -123,12 +180,21 @@ struct RouteBMissionArmResult {
     std::optional<double> t100_certified_s;
     double final_truth_coverage = 0.0;
     double final_certified_coverage = 0.0;
+    std::size_t required_passes = 1;
+    std::size_t completed_passes = 0;
+    std::vector<double> pass_completion_times_s;
+    double effective_certified_coverage = 0.0;
     int false_certified_count = 0;
     bool certified_subset_of_truth = true;
     std::size_t static_parent_violations = 0;
     std::size_t dag_violations = 0;
     std::size_t total_mbb_swaps = 0;
+    double estimator_wall_mean_ms = 0.0;
+    double estimator_wall_p99_ms = 0.0;
+    std::size_t estimator_wall_samples = 0;
+    RouteBOnboardTimingAndCommSummary onboard_timing_and_comm;
     RouteBClosedLoopAuditSummary audit;
+    RouteBMissionSpeedStats speed_stats;
     std::vector<RouteBCoverageSample> coverage_curve;
     std::vector<RouteBTrajectorySample> trajectory_samples;
     std::vector<RouteBMissionSnapshot> mission_snapshots;
@@ -284,6 +350,87 @@ inline std::vector<std::pair<int, int>> encodeGridMaskRle(
     return rle;
 }
 
+class StageSpeedCollector {
+public:
+    void observe(
+        const Swarm& sw,
+        const std::map<NodeId, double>* desired_speeds = nullptr,
+        const std::map<NodeId, bool>* desired_clipped = nullptr) {
+        for (const auto& robot : sw.robots) {
+            const NodeId id = static_cast<NodeId>(robot->id);
+            const Eigen::VectorXd vel = robot->model->getVelocity();
+            const double vx = vel(0);
+            const double vy = vel(1);
+            const double speed = std::hypot(vx, vy);
+            const double axis = std::max(std::abs(vx), std::abs(vy));
+            actual_speeds_.push_back(speed);
+            axis_speeds_.push_back(axis);
+            if (axis >= 24.5) ++axis_near_24p5_;
+            if (axis >= 24.9) ++axis_near_24p9_;
+            if (axis > 25.0 + 1.0e-9) ++axis_exceed_25p0_;
+            if (desired_speeds != nullptr) {
+                const auto it = desired_speeds->find(id);
+                if (it != desired_speeds->end()) {
+                    desired_speeds_.push_back(it->second);
+                }
+            }
+            if (desired_clipped != nullptr) {
+                const auto cit = desired_clipped->find(id);
+                if (cit != desired_clipped->end() && cit->second) {
+                    ++desired_clipped_;
+                }
+            }
+        }
+    }
+
+    RouteBStageSpeedSummary summarize() const {
+        RouteBStageSpeedSummary out;
+        out.samples = actual_speeds_.size();
+        out.desired_clipped_count = desired_clipped_;
+        out.axis_limit_near_24p5_count = axis_near_24p5_;
+        out.axis_limit_near_24p9_count = axis_near_24p9_;
+        out.axis_limit_exceed_25p0_count = axis_exceed_25p0_;
+        auto quantile = [](std::vector<double> v, double q) -> double {
+            if (v.empty()) return 0.0;
+            std::sort(v.begin(), v.end());
+            const std::size_t idx = std::min(
+                v.size() - 1,
+                static_cast<std::size_t>(std::floor(q * static_cast<double>(v.size() - 1))));
+            return v[idx];
+        };
+        auto mean_of = [](const std::vector<double>& v) -> double {
+            if (v.empty()) return 0.0;
+            return std::accumulate(v.begin(), v.end(), 0.0) / static_cast<double>(v.size());
+        };
+        if (!actual_speeds_.empty()) {
+            out.actual_speed_mean_mps = mean_of(actual_speeds_);
+            out.actual_speed_p50_mps = quantile(actual_speeds_, 0.50);
+            out.actual_speed_p95_mps = quantile(actual_speeds_, 0.95);
+            out.actual_speed_max_mps = *std::max_element(actual_speeds_.begin(), actual_speeds_.end());
+        }
+        if (!axis_speeds_.empty()) {
+            out.axis_speed_p95_mps = quantile(axis_speeds_, 0.95);
+            out.axis_speed_max_mps = *std::max_element(axis_speeds_.begin(), axis_speeds_.end());
+        }
+        if (!desired_speeds_.empty()) {
+            out.desired_speed_mean_mps = mean_of(desired_speeds_);
+            out.desired_speed_p50_mps = quantile(desired_speeds_, 0.50);
+            out.desired_speed_p95_mps = quantile(desired_speeds_, 0.95);
+            out.desired_speed_max_mps = *std::max_element(desired_speeds_.begin(), desired_speeds_.end());
+        }
+        return out;
+    }
+
+private:
+    std::vector<double> actual_speeds_;
+    std::vector<double> axis_speeds_;
+    std::vector<double> desired_speeds_;
+    std::size_t desired_clipped_ = 0;
+    std::size_t axis_near_24p5_ = 0;
+    std::size_t axis_near_24p9_ = 0;
+    std::size_t axis_exceed_25p0_ = 0;
+};
+
 class FrontierSweepPolicy {
 public:
     FrontierSweepPolicy(
@@ -296,7 +443,8 @@ public:
         double sensor_radius_m = 400.0,
         bool dynamic_chain_sweep = false,
         double search_speed_cap_mps = 0.0,
-        double d_dep_m = 850.0)
+        double d_dep_m = 850.0,
+        bool search_velocity_law_uncapped = false)
         : mobile_ids_(active_tri.mobile_ids),
           slots_(active_tri.positions),
           beacons_(active_tri.beacons),
@@ -309,7 +457,8 @@ public:
           sensor_radius_(sensor_radius_m),
           dynamic_chain_sweep_(dynamic_chain_sweep),
           search_speed_cap_mps_(search_speed_cap_mps),
-          d_dep_m_(d_dep_m) {
+          d_dep_m_(d_dep_m),
+          search_velocity_law_uncapped_(search_velocity_law_uncapped) {
         std::map<NodeId, int> hop;
         std::map<NodeId, Eigen::Vector2d> root_pt;
         for (const auto& [bid, bp] : beacons_) {
@@ -369,16 +518,21 @@ public:
                 }
             }
 
-            if (search_speed_cap_mps_ > 0.0) {
+            if (search_speed_cap_mps_ > 0.0 || search_velocity_law_uncapped_) {
                 Eigen::Vector2d v_des = 0.65 * (w - p);
                 const double sp = v_des.norm();
-                if (sp > search_speed_cap_mps_) {
+                const bool clipped = (search_speed_cap_mps_ > 0.0 && sp > search_speed_cap_mps_);
+                if (clipped) {
                     v_des *= (search_speed_cap_mps_ / sp);
                 }
+                last_desired_speeds_[id] = sp;
+                last_desired_clipped_[id] = clipped;
                 out_nominal[id] = (1.6 * (v_des - v))
                                       .cwiseMax(-a_max_)
                                       .cwiseMin(a_max_);
             } else {
+                last_desired_speeds_[id] = 0.0;
+                last_desired_clipped_[id] = false;
                 out_nominal[id] = (kp_ * (w - p) - kd_ * v)
                                       .cwiseMax(-a_max_)
                                       .cwiseMin(a_max_);
@@ -399,6 +553,8 @@ public:
 
     std::size_t cachedUnsearchedCount() const { return unsearched_indices_.size(); }
     double searchAimDistanceDeadbandM() const { return kSearchYawDistDeadbandM; }
+    const std::map<NodeId, double>& lastDesiredSpeeds() const { return last_desired_speeds_; }
+    const std::map<NodeId, bool>& lastDesiredClipped() const { return last_desired_clipped_; }
     std::optional<Eigen::Vector2d> aimPoint(NodeId id) const {
         const auto it = aim_points_.find(id);
         if (it == aim_points_.end()) return std::nullopt;
@@ -903,6 +1059,7 @@ private:
     bool dynamic_chain_sweep_ = false;
     double search_speed_cap_mps_ = 0.0;
     double d_dep_m_ = 850.0;
+    bool search_velocity_law_uncapped_ = false;
     bool targets_initialized_ = false;
     bool unsearched_initialized_ = false;
     std::vector<int> unsearched_indices_;
@@ -910,6 +1067,8 @@ private:
     std::map<NodeId, Eigen::Vector2d> targets_;
     std::map<NodeId, Eigen::Vector2d> aim_points_;
     std::map<NodeId, int> aim_cell_indices_;
+    std::map<NodeId, double> last_desired_speeds_;
+    std::map<NodeId, bool> last_desired_clipped_;
 };
 
 }  // namespace route_b_mission_detail
@@ -1029,7 +1188,9 @@ inline RouteBMissionComparison runTwoRegimeMissionComparison(
     route_b_mission_detail::FrontierSweepPolicy prefix_sweep(
         dom.initial_tri, mcfg.patrol_radius_m, 0.8, 1.8, mcfg.a_max_mps2,
         mcfg.max_yaw_rate_radps, acfg.sensor_radius_m,
-        mcfg.dynamic_chain_sweep, mcfg.search_speed_cap_mps, mcfg.d_dep_m);
+        mcfg.dynamic_chain_sweep, mcfg.search_speed_cap_mps, mcfg.d_dep_m,
+        mcfg.search_velocity_law_uncapped);
+    route_b_mission_detail::StageSpeedCollector prefix_speed_col;
 
     const std::size_t fork_ticks = static_cast<std::size_t>(std::llround(mcfg.t_fork_s / mcfg.dt_s));
     std::vector<RouteBCoverageSample> prefix_curve;
@@ -1111,6 +1272,8 @@ inline RouteBMissionComparison runTwoRegimeMissionComparison(
             if (!step.advanced) {
                 throw std::runtime_error("Route B prefix step aborted: " + step.reason);
             }
+            prefix_speed_col.observe(
+                swarm_prefix, &prefix_sweep.lastDesiredSpeeds(), &prefix_sweep.lastDesiredClipped());
         } catch (const std::exception& e) {
             throw std::runtime_error(std::string("prefix_step: ") + e.what());
         }
@@ -1219,11 +1382,15 @@ inline RouteBMissionComparison runTwoRegimeMissionComparison(
         }
     };
 
+    const auto prefix_speed_summary = prefix_speed_col.summarize();
+
     // 3. Arm A: Stay in initial formation
     if (!mcfg.skip_stay_arm) {
         const auto wt0 = std::chrono::steady_clock::now();
         out.stay.arm_name = "stay";
         out.stay.reconfig_completed = true;
+        out.stay.speed_stats.prefix = prefix_speed_summary;
+        route_b_mission_detail::StageSpeedCollector stay_speed_col;
         out.stay.coverage_curve = prefix_curve;
         if (mcfg.record_trajectory_samples) {
             out.stay.trajectory_samples = prefix_traj;
@@ -1234,7 +1401,8 @@ inline RouteBMissionComparison runTwoRegimeMissionComparison(
         route_b_mission_detail::FrontierSweepPolicy stay_sweep(
             dom.initial_tri, mcfg.patrol_radius_m, 0.8, 1.8, mcfg.a_max_mps2,
             mcfg.max_yaw_rate_radps, acfg.sensor_radius_m,
-            mcfg.dynamic_chain_sweep, mcfg.search_speed_cap_mps, mcfg.d_dep_m);
+            mcfg.dynamic_chain_sweep, mcfg.search_speed_cap_mps, mcfg.d_dep_m,
+            mcfg.search_velocity_law_uncapped);
 
         for (std::size_t tick = fork_ticks; tick < max_ticks; ++tick) {
             const double t_s = static_cast<double>(tick + 1) * mcfg.dt_s;
@@ -1254,6 +1422,8 @@ inline RouteBMissionComparison runTwoRegimeMissionComparison(
                     break;
                 }
                 auditor.observe(swarm_stay, adapter_stay.runtimeSnapshot());
+                stay_speed_col.observe(
+                    swarm_stay, &stay_sweep.lastDesiredSpeeds(), &stay_sweep.lastDesiredClipped());
             } catch (const std::exception& e) {
                 throw std::runtime_error(std::string("stay_step_obs: ") + e.what());
             }
@@ -1280,6 +1450,7 @@ inline RouteBMissionComparison runTwoRegimeMissionComparison(
         out.stay.false_certified_count = adapter_stay.coverage().falseCertifiedCount();
         out.stay.certified_subset_of_truth = adapter_stay.coverage().certifiedSubsetOfTruth();
         out.stay.audit = auditor.summarize();
+        out.stay.speed_stats.search = stay_speed_col.summarize();
         out.stay.wall_clock_s =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - wt0).count();
     }
@@ -1290,6 +1461,10 @@ inline RouteBMissionComparison runTwoRegimeMissionComparison(
         out.switch_arm.arm_name = "switch";
         out.switch_arm.reconfig_completed = false;
         out.switch_arm.reconfig_entry_s = mcfg.t_fork_s;
+        out.switch_arm.speed_stats.prefix = prefix_speed_summary;
+        route_b_mission_detail::StageSpeedCollector entry_speed_col;
+        route_b_mission_detail::StageSpeedCollector reconfig_speed_col;
+        route_b_mission_detail::StageSpeedCollector post_speed_col;
         out.switch_arm.coverage_curve = prefix_curve;
         if (mcfg.record_trajectory_samples) {
             out.switch_arm.trajectory_samples = prefix_traj;
@@ -1407,6 +1582,7 @@ inline RouteBMissionComparison runTwoRegimeMissionComparison(
                         break;
                     }
                     auditor.observe(swarm_sw, adapter_sw.runtimeSnapshot());
+                    entry_speed_col.observe(swarm_sw);
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("entry_step_obs: ") + e.what());
                 }
@@ -1421,6 +1597,8 @@ inline RouteBMissionComparison runTwoRegimeMissionComparison(
                 }
                 if (entry_exec.arrived(adapter_sw.runtimeSnapshot().estimate, entry_elapsed_s)) {
                     stage = SwitchStage::Reconfig;
+                    out.switch_arm.reconfig_start_certified_coverage =
+                        adapter_sw.coverage().certifiedFraction();
                     try {
                         pipe_session.emplace(
                             swarm_sw, adapter_sw, dom.initial_tri, resolved_target,
@@ -1434,6 +1612,7 @@ inline RouteBMissionComparison runTwoRegimeMissionComparison(
                 bool done = false;
                 try {
                     done = pipe_session->stepOnce(&yaw);
+                    reconfig_speed_col.observe(swarm_sw);
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("pipe_step: ") + e.what());
                 }
@@ -1452,6 +1631,8 @@ inline RouteBMissionComparison runTwoRegimeMissionComparison(
                 if (done) {
                     out.switch_arm.reconfig_completed = true;
                     out.switch_arm.reconfig_complete_s = t_s;
+                    out.switch_arm.reconfig_end_certified_coverage =
+                        adapter_sw.coverage().certifiedFraction();
                     out.switch_arm.static_parent_violations = pipe_session->staticParentViolations();
                     out.switch_arm.dag_violations = pipe_session->dagViolations();
                     out.switch_arm.total_mbb_swaps = pipe_session->totalMbbSwaps();
@@ -1459,7 +1640,8 @@ inline RouteBMissionComparison runTwoRegimeMissionComparison(
                     post_sweep.emplace(
                         resolved_target, mcfg.patrol_radius_m, 0.8, 1.8,
                         mcfg.a_max_mps2, mcfg.max_yaw_rate_radps, acfg.sensor_radius_m,
-                        mcfg.dynamic_chain_sweep, mcfg.search_speed_cap_mps, mcfg.d_dep_m);
+                        mcfg.dynamic_chain_sweep, mcfg.search_speed_cap_mps, mcfg.d_dep_m,
+                        mcfg.search_velocity_law_uncapped);
                 }
             } else {
                 const auto snap = adapter_sw.runtimeSnapshot();
@@ -1484,6 +1666,8 @@ inline RouteBMissionComparison runTwoRegimeMissionComparison(
                 }
                 try {
                     auditor.observe(swarm_sw, adapter_sw.runtimeSnapshot());
+                    post_speed_col.observe(
+                        swarm_sw, &post_sweep->lastDesiredSpeeds(), &post_sweep->lastDesiredClipped());
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("post_sweep_obs: ") + e.what());
                 }
@@ -1522,6 +1706,9 @@ inline RouteBMissionComparison runTwoRegimeMissionComparison(
         out.switch_arm.false_certified_count = adapter_sw.coverage().falseCertifiedCount();
         out.switch_arm.certified_subset_of_truth = adapter_sw.coverage().certifiedSubsetOfTruth();
         out.switch_arm.audit = auditor.summarize();
+        out.switch_arm.speed_stats.entry = entry_speed_col.summarize();
+        out.switch_arm.speed_stats.reconfig = reconfig_speed_col.summarize();
+        out.switch_arm.speed_stats.search = post_speed_col.summarize();
         out.switch_arm.wall_clock_s =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - wt0).count();
     }

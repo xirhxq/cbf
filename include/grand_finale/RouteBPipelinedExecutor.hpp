@@ -49,6 +49,11 @@ struct RouteBPipelinedConfig {
     double t_settle_s = 1.0;
     double kp = 0.8;
     double kd = 1.8;
+    bool fly_through_waypoints = false;
+    bool relaxed_same_dir_funnel = false;
+    double fly_through_pos_tol_m = 15.0;
+    double collision_lambda1 = 1.0;
+    double collision_lambda2 = 1.0;
     double waypoint_pos_tol_m = 4.0;
     double waypoint_speed_tol_mps = 0.8;
     double terminal_pos_tol_m = 3.5;
@@ -60,6 +65,9 @@ struct RouteBPipelinedConfig {
     unsigned int link_seed = 20261123;
     double maximum_range_aoi_s = 3.5;
     RangeMeasurementScope range_measurement_scope = RangeMeasurementScope::AllWithinCutoff;
+    EstimatorMode estimator_mode = EstimatorMode::InterimMasterDekf;
+    bool sci_use_active_dag_only = false;
+    SciObjective sci_objective = SciObjective::PositionTrace2D;
     bool enable_auxiliary_handover_ranges = true;
     bool strict_two_ref_collinear_baseline = false;
     bool record_scale_radius_series = false;
@@ -128,6 +136,7 @@ struct AgentPlan {
     double last_finish_s = -1.0;
     bool awaiting_mbb_union_finish = false;
     std::optional<NodeId> stationary_handover_probe_ref;
+    std::vector<std::vector<double>> move_end_speed_caps;
 };
 
 inline std::size_t firstInstallLegIndex(
@@ -144,15 +153,56 @@ inline std::size_t firstInstallLegIndex(
     if (has_coast) return last_coast + 1;
     if (mv.legs.size() >= 2 && (mv.legs.front().start - tgt.positions.at(mv.node)).norm() > 1.0e-6) {
         for (std::size_t i = 1; i < mv.legs.size(); ++i) {
-            if (mv.legs[i].kind == "root") return i;
+            if (mv.legs[i].kind == "root" || mv.legs[i].kind == "bisector" ||
+                mv.legs[i].kind == "tip") {
+                return i;
+            }
         }
     }
     return 0;
 }
 
-inline std::vector<NodeId> legRefs(const RouteBLeg& leg) {
+inline double computeFlyThroughCornerSpeed(
+    const RouteBLeg& cur,
+    const RouteBLeg& nxt,
+    double v_cruise) {
+    const double l1 = (cur.end - cur.start).norm();
+    const double l2 = (nxt.end - nxt.start).norm();
+    if (l1 <= 1.0e-6 || l2 <= 1.0e-6) return v_cruise;
+    const Eigen::Vector2d t1 = (cur.end - cur.start) / l1;
+    const Eigen::Vector2d t2 = (nxt.end - nxt.start) / l2;
+    const double c = t1.dot(t2);
+    if (c >= 0.995) return v_cruise;
+    if (c > 0.0) return std::min(v_cruise, std::max(5.0, 12.0 * c));
+    return std::min(v_cruise, 2.0);
+}
+
+inline std::vector<double> computeMoveEndSpeedCaps(
+    const RouteBMove& mv,
+    double v_cruise,
+    double accel_mps2,
+    double brake_headroom = 0.72) {
+    const std::size_t m = mv.legs.size();
+    std::vector<double> caps(m, 0.0);
+    if (m <= 1) return caps;
+    const double a_eff = std::max(0.1, brake_headroom * accel_mps2);
+    for (std::size_t idx = m - 1; idx-- > 0;) {
+        const double v_turn = computeFlyThroughCornerSpeed(mv.legs[idx], mv.legs[idx + 1], v_cruise);
+        const double nxt_len = (mv.legs[idx + 1].end - mv.legs[idx + 1].start).norm();
+        const double v_brake = std::sqrt(caps[idx + 1] * caps[idx + 1] + 2.0 * a_eff * nxt_len);
+        caps[idx] = std::min(v_turn, v_brake);
+    }
+    return caps;
+}
+
+inline std::vector<NodeId> activeLegRefs(const RouteBLeg& leg) {
     std::vector<NodeId> refs{leg.parents.first, leg.parents.second};
     if (leg.auxiliary.has_value()) refs.push_back(*leg.auxiliary);
+    return refs;
+}
+
+inline std::vector<NodeId> legRefs(const RouteBLeg& leg) {
+    std::vector<NodeId> refs = activeLegRefs(leg);
     if (leg.prerequest_next_parent.has_value()) refs.push_back(*leg.prerequest_next_parent);
     return refs;
 }
@@ -249,6 +299,12 @@ public:
                 ap.last_finish_s = 0.0;
             } else {
                 ap.moves = moves_by_node.at(nid);
+                ap.move_end_speed_caps.reserve(ap.moves.size());
+                for (const auto& mv : ap.moves) {
+                    ap.move_end_speed_caps.push_back(
+                        route_b_exec_detail::computeMoveEndSpeedCaps(
+                            mv, exec_cfg_.v_cruise_mps, exec_cfg_.accel_mps2));
+                }
                 ap.state = route_b_exec_detail::AgentExecState::QueuedWithdraw;
                 const auto it = std::find(launch_order.begin(), launch_order.end(), nid);
                 ap.launch_rank = static_cast<int>(it - launch_order.begin());
@@ -317,22 +373,21 @@ public:
         using namespace route_b_exec_detail;
         if (finished_) return true;
 
+        const auto guidance_t0 = std::chrono::steady_clock::now();
         const double now_s = static_cast<double>(ticks_) * exec_cfg_.dt_s;
         auto snap = adapter_.runtimeSnapshot();
 
         bool just_finished_mbb = false;
+        std::vector<NodeId> mbb_finished_nodes;
         if (snap.adapter_transition_pending) {
             if (!adapter_.finishReplacementAfterFreshCycle(true)) {
                 ++mbb_retries_;
             } else {
                 just_finished_mbb = true;
                 for (auto& [nid, ap] : plans_) {
-                    (void)nid;
                     if (ap.awaiting_mbb_union_finish) {
                         ap.awaiting_mbb_union_finish = false;
-                        ++ap.leg_idx;
-                        ap.s_prog = 0.0;
-                        ap.v_ref = 0.0;
+                        mbb_finished_nodes.push_back(nid);
                     }
                 }
             }
@@ -341,10 +396,49 @@ public:
 
         std::map<NodeId, Eigen::Vector2d> est_pos;
         std::map<NodeId, Eigen::Vector2d> est_vel;
+        std::map<NodeId, double> est_eps;
+        std::map<NodeId, double> est_rho;
+        std::map<NodeId, double> v_eff_by_id;
         for (std::size_t i = 0; i < source_tri_.mobile_ids.size(); ++i) {
             const NodeId id = snap.estimate.mobile_ids[i];
             est_pos[id] = snap.estimate.mean.segment<2>(4 * static_cast<Eigen::Index>(i));
             est_vel[id] = snap.estimate.mean.segment<2>(4 * static_cast<Eigen::Index>(i) + 2);
+            est_eps[id] = detail::positionScaleRadius(
+                snap.estimate, id, 3.0, UncertaintyScaleMode::TraceRoot);
+            est_rho[id] = detail::velocityScaleRadius(
+                snap.estimate, id, 3.0, UncertaintyScaleMode::TraceRoot);
+            v_eff_by_id[id] = std::min(
+                exec_cfg_.v_cruise_mps,
+                computeEffectiveNominalSpeedCap(
+                    25.0, est_rho[id], exec_cfg_.a_max_mps2, exec_cfg_.dt_s));
+        }
+
+        // Constraint-consistent inter-moving pipeline spacing: adds the pairwise collision
+        // HOCBF uncertainty tube (eps_a + eps_b + (rho_a + rho_b) / lambda1) to nominal d_pipe_m.
+        const double lam1_eff = std::max(0.1, exec_cfg_.collision_lambda1);
+        auto d_pipe_pair = [&](NodeId a, NodeId b) {
+            return exec_cfg_.d_pipe_m + (est_eps.at(a) + est_eps.at(b)) +
+                   (est_rho.at(a) + est_rho.at(b)) / lam1_eff;
+        };
+
+        auto advance_leg = [&](AgentPlan& ap) {
+            ++ap.leg_idx;
+            if (exec_cfg_.fly_through_waypoints && ap.move_idx < ap.moves.size() &&
+                ap.leg_idx < ap.moves[ap.move_idx].legs.size()) {
+                const auto& nxt_leg = ap.moves[ap.move_idx].legs[ap.leg_idx];
+                const double nlen = (nxt_leg.end - nxt_leg.start).norm();
+                const Eigen::Vector2d nt = (nlen > 1.0e-9)
+                    ? ((nxt_leg.end - nxt_leg.start) / nlen).eval()
+                    : Eigen::Vector2d(1.0, 0.0);
+                ap.s_prog = std::clamp((est_pos.at(ap.node) - nxt_leg.start).dot(nt), 0.0, nlen);
+                ap.v_ref = std::clamp(est_vel.at(ap.node).dot(nt), 0.0, v_eff_by_id.at(ap.node));
+            } else {
+                ap.s_prog = 0.0;
+                ap.v_ref = 0.0;
+            }
+        };
+        for (NodeId nid : mbb_finished_nodes) {
+            advance_leg(plans_.at(nid));
         }
 
         bool all_seated = true;
@@ -392,7 +486,7 @@ public:
         };
 
         auto ref_ready_for_leg = [&](const AgentPlan& ap, const RouteBLeg& leg, std::size_t leg_i) {
-            for (NodeId r : legRefs(leg)) {
+            for (NodeId r : activeLegRefs(leg)) {
                 if (source_tri_.isBeacon(r)) continue;
                 if (!is_stationary(r)) return false;
                 if ((ap.state == AgentExecState::Berthed || ap.state == AgentExecState::Moving) &&
@@ -402,10 +496,7 @@ public:
                         const std::size_t first_inst = firstInstallLegIndex(mv, target_tri_);
                         if (leg_i >= first_inst &&
                             (leg.kind == "root" || leg.kind == "bisector" || leg.kind == "tip")) {
-                            const auto tp = target_tri_.parents.at(ap.node);
-                            if (r == tp.first || r == tp.second) {
-                                if (plans_.at(r).state != AgentExecState::SeatedTarget) return false;
-                            }
+                            if (plans_.at(r).state != AgentExecState::SeatedTarget) return false;
                         }
                     }
                 }
@@ -468,6 +559,45 @@ public:
             return false;
         };
 
+        auto extract_descent_zone = [&](const RouteBMove& mv, std::size_t entering_leg_idx) {
+            double fx_lo = std::numeric_limits<double>::infinity();
+            double fx_hi = -std::numeric_limits<double>::infinity();
+            double entry_x = mv.legs[entering_leg_idx].end.x();
+            double coast_dx = 0.0;
+            for (std::size_t i = entering_leg_idx; i < mv.legs.size(); ++i) {
+                if (mv.legs[i].kind == "coast" || mv.legs[i].kind == "dock") {
+                    if (mv.legs[i].kind == "coast") {
+                        coast_dx = mv.legs[i].end.x() - mv.legs[i].start.x();
+                    }
+                    break;
+                }
+                fx_lo = std::min({fx_lo, mv.legs[i].start.x(), mv.legs[i].end.x()});
+                fx_hi = std::max({fx_hi, mv.legs[i].start.x(), mv.legs[i].end.x()});
+                entry_x = mv.legs[i].end.x();
+                if (mv.legs[i].kind == "root") {
+                    if (i + 1 < mv.legs.size() && mv.legs[i + 1].kind == "coast") {
+                        coast_dx = mv.legs[i + 1].end.x() - mv.legs[i + 1].start.x();
+                    }
+                    break;
+                }
+            }
+            return std::make_tuple(
+                fx_lo - exec_cfg_.d_pipe_m, fx_hi + exec_cfg_.d_pipe_m, entry_x, coast_dx);
+        };
+
+        auto same_dir_coast_cleared = [&](double entry_x, double my_coast_dx, const AgentPlan& oag,
+                                          const Eigen::Vector2d& opt) {
+            if (!exec_cfg_.relaxed_same_dir_funnel || std::abs(my_coast_dx) <= 1.0e-6) return false;
+            const auto& omv = oag.moves[oag.move_idx];
+            if (oag.leg_idx >= omv.legs.size()) return false;
+            const auto& oleg = omv.legs[oag.leg_idx];
+            if (oleg.kind != "coast") return false;
+            const double odx = oleg.end.x() - oleg.start.x();
+            if (odx * my_coast_dx <= 0.0) return false;
+            const double dir_sign = (my_coast_dx > 0.0) ? 1.0 : -1.0;
+            return (opt.x() - entry_x) * dir_sign >= exec_cfg_.d_pipe_m;
+        };
+
         auto funnel_corridor_conflict = [&](const AgentPlan& ag,
                                             const Eigen::Vector2d& cand_pt,
                                             std::size_t entering_leg_idx) {
@@ -479,19 +609,13 @@ public:
                 (cand_pt.y() < corridor_top - 1.0e-6) &&
                 (est_pos.at(ag.node).y() >= corridor_top - 25.0);
             if (!is_wd_descent) return false;
-            double fx_lo = std::numeric_limits<double>::infinity();
-            double fx_hi = -std::numeric_limits<double>::infinity();
-            for (std::size_t i = entering_leg_idx; i < mv.legs.size(); ++i) {
-                fx_lo = std::min({fx_lo, mv.legs[i].start.x(), mv.legs[i].end.x()});
-                fx_hi = std::max({fx_hi, mv.legs[i].start.x(), mv.legs[i].end.x()});
-                if (mv.legs[i].kind == "root") break;
-            }
-            fx_lo -= exec_cfg_.d_pipe_m;
-            fx_hi += exec_cfg_.d_pipe_m;
+            const auto [fx_lo, fx_hi, entry_x, my_coast_dx] =
+                extract_descent_zone(mv, entering_leg_idx);
             for (const auto& [oid, oag] : plans_) {
                 if (oid == ag.node || oag.state != AgentExecState::Moving) continue;
                 const auto& opt = est_pos.at(oid);
                 if (opt.y() >= corridor_top) continue;
+                if (same_dir_coast_cleared(entry_x, my_coast_dx, oag, opt)) continue;
                 if (fx_lo <= opt.x() && opt.x() <= fx_hi) return true;
                 const auto& omv = oag.moves[oag.move_idx];
                 for (std::size_t i = oag.leg_idx; i < omv.legs.size(); ++i) {
@@ -623,7 +747,7 @@ public:
             const auto& my_p = est_pos.at(nid);
             for (const auto& [oid, oag] : plans_) {
                 if (oid == nid || oag.state != AgentExecState::Moving) continue;
-                if ((my_p - est_pos.at(oid)).norm() < exec_cfg_.d_pipe_m) return false;
+                if ((my_p - est_pos.at(oid)).norm() < d_pipe_pair(nid, oid)) return false;
             }
             return true;
         };
@@ -695,6 +819,14 @@ public:
             const auto& ap = plans_.at(id);
             const std::size_t rem_legs = ap.moves[ap.move_idx].legs.size() - ap.leg_idx;
             const int last_mv = (ap.move_idx + 1 == ap.moves.size()) ? 0 : 1;
+            // For 1-move direct-matched transfers (including 1->M multi-column splits where
+            // later-launched roots of a new column have fewer remaining legs than earlier-launched
+            // upper-rung movers still descending the same source spine), prioritize launch_rank
+            // before rem_legs to preserve source-spine and corridor-mouth FIFO order.
+            if (ap.moves.size() == 1) {
+                return std::make_tuple(
+                    last_mv, static_cast<std::size_t>(ap.launch_rank), static_cast<int>(rem_legs), id);
+            }
             return std::make_tuple(last_mv, rem_legs, ap.launch_rank, id);
         };
         std::sort(moving_list.begin(), moving_list.end(), [&](NodeId a, NodeId b) {
@@ -724,12 +856,39 @@ public:
             auto& ap = plans_.at(nid);
             auto& mv = ap.moves[ap.move_idx];
             const auto& leg = mv.legs[ap.leg_idx];
+            const double v_eff_i = v_eff_by_id.at(nid);
 
             if (ap.awaiting_mbb_union_finish) {
-                nominal[nid] = (exec_cfg_.kp * (leg.end - est_pos.at(nid)) -
-                                exec_cfg_.kd * est_vel.at(nid))
-                                   .cwiseMax(-exec_cfg_.a_max_mps2)
-                                   .cwiseMin(exec_cfg_.a_max_mps2);
+                if (exec_cfg_.fly_through_waypoints && ap.leg_idx + 1 < mv.legs.size()) {
+                    const auto& nxt_leg = mv.legs[ap.leg_idx + 1];
+                    const double nlen = (nxt_leg.end - nxt_leg.start).norm();
+                    const Eigen::Vector2d nt = (nlen > 1.0e-9)
+                        ? ((nxt_leg.end - nxt_leg.start) / nlen).eval()
+                        : Eigen::Vector2d(1.0, 0.0);
+                    const double proj = std::clamp(
+                        (est_pos.at(nid) - nxt_leg.start).dot(nt), 0.0, nlen);
+                    const double nxt_rem = std::max(0.0, nlen - proj);
+                    const double nxt_v_end = (ap.leg_idx + 2 < mv.legs.size())
+                        ? std::min(v_eff_i, ap.move_end_speed_caps[ap.move_idx][ap.leg_idx + 1])
+                        : 0.0;
+                    const double v_union_stop = std::sqrt(
+                        nxt_v_end * nxt_v_end + 2.0 * 0.72 * exec_cfg_.accel_mps2 * nxt_rem);
+                    const double v_union = std::clamp(
+                        ap.v_ref, 0.0,
+                        std::min(v_eff_i, std::min(ap.move_end_speed_caps[ap.move_idx][ap.leg_idx], v_union_stop)));
+                    const Eigen::Vector2d p_ref =
+                        nxt_leg.start + std::min(nlen, proj + v_union * exec_cfg_.dt_s) * nt;
+                    const Eigen::Vector2d v_ref = v_union * nt;
+                    nominal[nid] = (exec_cfg_.kp * (p_ref - est_pos.at(nid)) +
+                                    exec_cfg_.kd * (v_ref - est_vel.at(nid)))
+                                       .cwiseMax(-exec_cfg_.a_max_mps2)
+                                       .cwiseMin(exec_cfg_.a_max_mps2);
+                } else {
+                    nominal[nid] = (exec_cfg_.kp * (leg.end - est_pos.at(nid)) -
+                                    exec_cfg_.kd * est_vel.at(nid))
+                                       .cwiseMax(-exec_cfg_.a_max_mps2)
+                                       .cwiseMin(exec_cfg_.a_max_mps2);
+                }
                 continue;
             }
 
@@ -739,14 +898,48 @@ public:
 
             const bool at_end_geom = ap.s_prog >= seg_len - 1.0e-6;
             const bool at_terminal_leg = (ap.leg_idx + 1 == mv.legs.size());
-            const double pos_tol =
-                at_terminal_leg ? exec_cfg_.terminal_pos_tol_m : exec_cfg_.waypoint_pos_tol_m;
-            const double spd_tol =
-                at_terminal_leg ? exec_cfg_.terminal_speed_tol_mps : exec_cfg_.waypoint_speed_tol_mps;
+            double v_end = 0.0;
+            bool next_guard_ok = false;
+            if (!at_terminal_leg) {
+                const auto& nxt_leg = mv.legs[ap.leg_idx + 1];
+                next_guard_ok =
+                    ref_ready_for_leg(ap, nxt_leg, ap.leg_idx + 1) &&
+                    !funnel_corridor_conflict(ap, leg.end, ap.leg_idx + 1) &&
+                    !coast_direction_conflict(ap, nxt_leg) &&
+                    !install_funnel_conflict(ap, leg.end);
+                if (next_guard_ok && exec_cfg_.fly_through_waypoints) {
+                    bool wp_congested = false;
+                    for (std::size_t h_idx = 0; h_idx < rank_idx; ++h_idx) {
+                        const NodeId leader = moving_list[h_idx];
+                        if ((leg.end - est_pos.at(leader)).norm() < d_pipe_pair(nid, leader)) {
+                            wp_congested = true;
+                            break;
+                        }
+                    }
+                    if (!wp_congested) {
+                        v_end = std::min(v_eff_i, ap.move_end_speed_caps[ap.move_idx][ap.leg_idx]);
+                    }
+                }
+            }
+
+            const bool use_fly_through =
+                !at_terminal_leg && exec_cfg_.fly_through_waypoints && v_end > 1.0;
+            const bool sharp_fly_through = use_fly_through && v_end <= 4.0;
+            const double pos_tol = at_terminal_leg
+                ? exec_cfg_.terminal_pos_tol_m
+                : (sharp_fly_through
+                       ? 5.0
+                       : (use_fly_through ? exec_cfg_.fly_through_pos_tol_m : exec_cfg_.waypoint_pos_tol_m));
+            const double spd_tol = at_terminal_leg
+                ? exec_cfg_.terminal_speed_tol_mps
+                : exec_cfg_.waypoint_speed_tol_mps;
+            const bool vel_ok = sharp_fly_through
+                ? (est_vel.at(nid).norm() <= v_end + 2.0)
+                : (use_fly_through || est_vel.at(nid).norm() <= spd_tol);
             const bool arrived_wp =
                 at_end_geom &&
                 (est_pos.at(nid) - leg.end).norm() <= pos_tol &&
-                est_vel.at(nid).norm() <= spd_tol;
+                vel_ok;
 
             if (arrived_wp) {
                 if (at_terminal_leg) {
@@ -760,11 +953,37 @@ public:
                     continue;
                 }
 
-                const auto& nxt_leg = mv.legs[ap.leg_idx + 1];
+                const std::size_t cur_leg_idx = ap.leg_idx;
+                const auto& nxt_leg = mv.legs[cur_leg_idx + 1];
                 const bool guard_ok =
-                    ref_ready_for_leg(ap, nxt_leg, ap.leg_idx + 1) &&
-                    !funnel_corridor_conflict(ap, leg.end, ap.leg_idx + 1) &&
+                    ref_ready_for_leg(ap, nxt_leg, cur_leg_idx + 1) &&
+                    !funnel_corridor_conflict(ap, leg.end, cur_leg_idx + 1) &&
                     !coast_direction_conflict(ap, nxt_leg);
+
+                auto set_smooth_fly_through_nominal = [&]() {
+                    const double nlen = (nxt_leg.end - nxt_leg.start).norm();
+                    const Eigen::Vector2d nt = (nlen > 1.0e-9)
+                        ? ((nxt_leg.end - nxt_leg.start) / nlen).eval()
+                        : Eigen::Vector2d(1.0, 0.0);
+                    const double proj = std::clamp(
+                        (est_pos.at(nid) - nxt_leg.start).dot(nt), 0.0, nlen);
+                    const double nxt_rem = std::max(0.0, nlen - proj);
+                    const double nxt_v_end = (cur_leg_idx + 2 < mv.legs.size())
+                        ? std::min(v_eff_i, ap.move_end_speed_caps[ap.move_idx][cur_leg_idx + 1])
+                        : 0.0;
+                    const double v_tgt_stop = std::sqrt(
+                        nxt_v_end * nxt_v_end + 2.0 * 0.72 * exec_cfg_.accel_mps2 * nxt_rem);
+                    const double v_tgt = std::clamp(
+                        ap.v_ref, 0.0,
+                        std::min(v_eff_i, std::min(ap.move_end_speed_caps[ap.move_idx][cur_leg_idx], v_tgt_stop)));
+                    const Eigen::Vector2d p_ref =
+                        nxt_leg.start + std::min(nlen, proj + v_tgt * exec_cfg_.dt_s) * nt;
+                    const Eigen::Vector2d v_ref = v_tgt * nt;
+                    nominal[nid] = (exec_cfg_.kp * (p_ref - est_pos.at(nid)) +
+                                    exec_cfg_.kd * (v_ref - est_vel.at(nid)))
+                                       .cwiseMax(-exec_cfg_.a_max_mps2)
+                                       .cwiseMin(exec_cfg_.a_max_mps2);
+                };
 
                 if (guard_ok) {
                     const auto& cur_set = active_parents_map.at(nid);
@@ -778,15 +997,21 @@ public:
                     }
                     if (adds.empty() && rems.empty()) {
                         ap.stationary_handover_probe_ref.reset();
-                        ++ap.leg_idx;
-                        ap.s_prog = 0.0;
-                        ap.v_ref = 0.0;
+                        advance_leg(ap);
+                        if (exec_cfg_.fly_through_waypoints) {
+                            set_smooth_fly_through_nominal();
+                            continue;
+                        }
                     } else if (adds.size() == 1 && rems.size() == 1 && !supervisor_busy) {
                         if (adapter_.beginReplacement({adds[0], nid}, {rems[0], nid}, false)) {
                             ap.stationary_handover_probe_ref.reset();
                             supervisor_busy = true;
                             ap.awaiting_mbb_union_finish = true;
                             ++total_mbb_swaps_;
+                            if (exec_cfg_.fly_through_waypoints) {
+                                set_smooth_fly_through_nominal();
+                                continue;
+                            }
                         } else {
                             if (exec_cfg_.strict_two_ref_collinear_baseline) {
                                 ap.stationary_handover_probe_ref = adds[0];
@@ -805,7 +1030,17 @@ public:
             const double d_stop =
                 (ap.v_ref * ap.v_ref) / (2.0 * exec_cfg_.accel_mps2) + 12.0;
             const double look_prog = std::min(seg_len, ap.s_prog + d_stop);
-            const Eigen::Vector2d cand_pt = leg.start + look_prog * tangent;
+            Eigen::Vector2d cand_pt = leg.start + look_prog * tangent;
+            if (exec_cfg_.fly_through_waypoints && ap.s_prog + d_stop > seg_len &&
+                !at_terminal_leg && leg.kind == "coast" &&
+                mv.legs[ap.leg_idx + 1].kind == "coast") {
+                const auto& nxt = mv.legs[ap.leg_idx + 1];
+                const double nlen = (nxt.end - nxt.start).norm();
+                if (nlen > 1.0e-9) {
+                    const double over = std::min(nlen, ap.s_prog + d_stop - seg_len);
+                    cand_pt = nxt.start + over * ((nxt.end - nxt.start) / nlen);
+                }
+            }
             bool hold = !ref_ready_for_leg(ap, leg, ap.leg_idx) ||
                         funnel_corridor_conflict(ap, cand_pt, ap.leg_idx) ||
                         install_funnel_conflict(ap, cand_pt);
@@ -815,18 +1050,14 @@ public:
                 leg.end.y() < leg.start.y() - 1.0e-6 &&
                 cand_pt.y() < corridor_top - 1.0e-6 &&
                 est_pos.at(nid).y() >= corridor_top - 25.0) {
-                double fx_lo = std::numeric_limits<double>::infinity();
-                double fx_hi = -std::numeric_limits<double>::infinity();
-                for (std::size_t i = ap.leg_idx; i < mv.legs.size(); ++i) {
-                    fx_lo = std::min({fx_lo, mv.legs[i].start.x(), mv.legs[i].end.x()});
-                    fx_hi = std::max({fx_hi, mv.legs[i].start.x(), mv.legs[i].end.x()});
-                    if (mv.legs[i].kind == "root") break;
-                }
-                fx_lo -= exec_cfg_.d_pipe_m;
-                fx_hi += exec_cfg_.d_pipe_m;
+                const auto [fx_lo, fx_hi, entry_x, my_coast_dx] =
+                    extract_descent_zone(mv, ap.leg_idx);
                 for (std::size_t h_idx = 0; h_idx < rank_idx; ++h_idx) {
                     const NodeId leader = moving_list[h_idx];
                     const auto& l_pos = est_pos.at(leader);
+                    if (same_dir_coast_cleared(entry_x, my_coast_dx, plans_.at(leader), l_pos)) {
+                        continue;
+                    }
                     if (l_pos.x() >= fx_lo && l_pos.x() <= fx_hi &&
                         l_pos.y() <= corridor_top + exec_cfg_.d_pipe_m) {
                         hold = true;
@@ -840,29 +1071,56 @@ public:
                     const NodeId leader = moving_list[h_idx];
                     const double sep_now = (est_pos.at(nid) - est_pos.at(leader)).norm();
                     const double sep_look = (cand_pt - est_pos.at(leader)).norm();
-                    if (sep_now < exec_cfg_.d_pipe_m || sep_look < exec_cfg_.d_pipe_m) {
+                    const double d_pair = d_pipe_pair(nid, leader);
+                    if (sep_now < d_pair || sep_look < d_pair) {
                         hold = true;
                         break;
                     }
                 }
             }
 
-            const double rem = std::max(0.0, seg_len - ap.s_prog);
-            const double v_stop = std::sqrt(2.0 * exec_cfg_.accel_mps2 * rem);
-            const double v_target = hold ? 0.0 : std::min(exec_cfg_.v_cruise_mps, v_stop);
+            const double phys_prog = std::clamp(
+                (est_pos.at(nid) - leg.start).dot(tangent), 0.0, seg_len);
+            const double rem = exec_cfg_.fly_through_waypoints
+                ? std::max(0.0, seg_len - phys_prog)
+                : std::max(0.0, seg_len - ap.s_prog);
+            const double v_end_eff = at_end_geom ? 0.0 : v_end;
+            const double v_stop = std::sqrt(v_end_eff * v_end_eff + 2.0 * exec_cfg_.accel_mps2 * rem);
+            const double v_target = (hold || at_end_geom) ? 0.0 : std::min(v_eff_i, v_stop);
+            const double prev_v_ref = ap.v_ref;
+            const double decel_lim = (v_target < ap.v_ref && v_eff_i < exec_cfg_.v_cruise_mps)
+                ? exec_cfg_.a_max_mps2
+                : exec_cfg_.accel_mps2;
             const double dv = std::clamp(
-                v_target - ap.v_ref, -exec_cfg_.accel_mps2 * exec_cfg_.dt_s,
+                v_target - ap.v_ref, -decel_lim * exec_cfg_.dt_s,
                 exec_cfg_.accel_mps2 * exec_cfg_.dt_s);
             ap.v_ref = std::max(0.0, ap.v_ref + dv);
             ap.s_prog = std::min(seg_len, ap.s_prog + ap.v_ref * exec_cfg_.dt_s);
+            if (exec_cfg_.fly_through_waypoints) {
+                ap.s_prog = std::min(ap.s_prog, std::min(seg_len, phys_prog + 4.0));
+            }
 
             const Eigen::Vector2d p_ref = leg.start + ap.s_prog * tangent;
             const Eigen::Vector2d v_ref = ap.v_ref * tangent;
-            nominal[nid] = (exec_cfg_.kp * (p_ref - est_pos.at(nid)) +
+            const Eigen::Vector2d a_ff = exec_cfg_.fly_through_waypoints
+                ? (((ap.v_ref - prev_v_ref) / exec_cfg_.dt_s) * tangent).eval()
+                : Eigen::Vector2d::Zero();
+            nominal[nid] = (a_ff +
+                            exec_cfg_.kp * (p_ref - est_pos.at(nid)) +
                             exec_cfg_.kd * (v_ref - est_vel.at(nid)))
                                .cwiseMax(-exec_cfg_.a_max_mps2)
                                .cwiseMin(exec_cfg_.a_max_mps2);
         }
+
+        // Phase 2B: uniform parameter-free nominal velocity governor (DEKF and SCI identically).
+        // Hard HOCBF rows remain 100% unchanged.
+        for (NodeId nid : source_tri_.mobile_ids) {
+            nominal[nid] = shapeNominalAccelerationForVelocityCap(
+                nominal.at(nid), est_vel.at(nid), 25.0,
+                est_rho.at(nid), exec_cfg_.a_max_mps2, exec_cfg_.dt_s);
+        }
+        last_step_guidance_wall_s_ = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - guidance_t0).count();
 
         const auto pre_topo = adapter_.supervisor().topology();
         for (const auto& e : pre_topo) {
@@ -909,6 +1167,7 @@ public:
         const auto step = (yaw_rates != nullptr)
             ? adapter_.stepWithNominalAndYawRates(nominal, *yaw_rates)
             : adapter_.stepWithNominal(nominal);
+        last_step_metrics_ = step;
         ++ticks_;
         if (exec_cfg_.record_timing_stats && step.advanced) {
             per_uav_qp_solve_s_.insert(
@@ -926,6 +1185,9 @@ public:
         }
         if (!step.advanced) {
             reason_ = "step_aborted:" + step.reason;
+            if (!step.failure_detail.empty()) {
+                reason_ += " (" + step.failure_detail + ")";
+            }
             makespan_s_ = now_s;
             finished_ = true;
             return false;
@@ -946,6 +1208,26 @@ public:
     std::size_t maxConcurrentMoving() const { return max_concurrent_moving_; }
     std::size_t totalMbbSwaps() const { return total_mbb_swaps_; }
     std::size_t mbbRetries() const { return mbb_retries_; }
+    std::size_t totalCompletedLegs() const {
+        std::size_t total = 0;
+        for (const auto& [nid, ap] : plans_) {
+            (void)nid;
+            if (ap.state == route_b_exec_detail::AgentExecState::SeatedTarget) {
+                for (const auto& mv : ap.moves) total += mv.legs.size();
+            } else {
+                for (std::size_t m = 0; m < ap.move_idx && m < ap.moves.size(); ++m) {
+                    total += ap.moves[m].legs.size();
+                }
+                if (ap.move_idx < ap.moves.size()) {
+                    total += ap.leg_idx;
+                    if (ap.state == route_b_exec_detail::AgentExecState::Settling) {
+                        ++total;
+                    }
+                }
+            }
+        }
+        return total;
+    }
     double minInterMovingDistanceM() const { return min_inter_moving_distance_m_; }
     const std::vector<double>& perUavQpSolveS() const { return per_uav_qp_solve_s_; }
     const std::vector<double>& perUavQpTotalS() const { return per_uav_qp_total_s_; }
@@ -953,6 +1235,8 @@ public:
     const std::vector<double>& tickTotalSamplesS() const { return tick_total_samples_s_; }
     std::size_t totalScheduledRangePackets() const { return total_scheduled_range_packets_; }
     std::size_t totalAcceptedRangePackets() const { return total_accepted_range_packets_; }
+    double lastStepGuidanceWallS() const { return last_step_guidance_wall_s_; }
+    const GrandFinaleSwarmStep& lastStepMetrics() const { return last_step_metrics_; }
 
     std::vector<RouteBGanttEntry> gantt() const {
         std::vector<RouteBGanttEntry> out;
@@ -994,6 +1278,8 @@ private:
     std::vector<double> tick_total_samples_s_;
     std::size_t total_scheduled_range_packets_ = 0;
     std::size_t total_accepted_range_packets_ = 0;
+    double last_step_guidance_wall_s_ = 0.0;
+    GrandFinaleSwarmStep last_step_metrics_;
 };
 
 inline RouteBPipelinedRunResult runClosedLoopReconfiguration(
@@ -1050,6 +1336,8 @@ inline RouteBPipelinedRunResult runClosedLoopReconfiguration(
     cfg.minimum_dwell_s = exec_cfg.dt_s;
     cfg.acceleration_half_box = exec_cfg.a_max_mps2;
     cfg.collision_distance_m = exec_cfg.d_safe_m;
+    cfg.collision_lambda1 = exec_cfg.collision_lambda1;
+    cfg.collision_lambda2 = exec_cfg.collision_lambda2;
     cfg.reference_distance_m = exec_cfg.d_dep_m;
     cfg.add_reference_distance_m = exec_cfg.d_dep_m - 1.0;
     cfg.reference_uncertainty_m = 0.0;
@@ -1071,6 +1359,9 @@ inline RouteBPipelinedRunResult runClosedLoopReconfiguration(
     cfg.cbf2026_uwb_channel.d_max_m = exec_cfg.uwb_d_max_m;
     cfg.cbf2026_uwb_channel.link_seed = exec_cfg.link_seed;
     cfg.range_measurement_scope = exec_cfg.range_measurement_scope;
+    cfg.estimator_mode = exec_cfg.estimator_mode;
+    cfg.sci_use_active_dag_only = exec_cfg.sci_use_active_dag_only;
+    cfg.sci_objective = exec_cfg.sci_objective;
     cfg.sensor_radius_m = 400.0;
     cfg.coverage_footprint_kind = CoverageFootprintKind::ForwardSector;
     cfg.coverage_half_angle_rad = M_PI / 3.0;
