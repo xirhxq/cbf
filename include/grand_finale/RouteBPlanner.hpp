@@ -295,7 +295,8 @@ struct DualSpineResult {
 inline DualSpineResult dualSpineToPortLegs(
     const RouteBTriangulation& tri,
     NodeId node,
-    double h_c) {
+    double h_c,
+    bool direct_corridor_port = false) {
     const auto face_path = dualFacePath(tri, node);
     Eigen::Vector2d here = tri.positions.at(node);
     std::vector<RouteBLeg> legs;
@@ -363,6 +364,17 @@ inline DualSpineResult dualSpineToPortLegs(
     }
     const NodeId b_left = root_beacons[0];
     const NodeId b_right = root_beacons[1];
+    if (direct_corridor_port && !legs.empty() && std::abs(here.y() - h_c) <= 1.0e-6) {
+        const double x_lo = tri.beacons.at(b_left).x();
+        const double x_hi = tri.beacons.at(b_right).x();
+        if (here.x() > x_lo + 1.0 && here.x() < x_hi - 1.0) {
+            const auto nearest2 = closestTwoAndThird(here, tri.beacons, tri.beacon_ids).first;
+            if ((nearest2.first == b_left && nearest2.second == b_right) ||
+                (nearest2.first == b_right && nearest2.second == b_left)) {
+                return {legs, here, {b_left, b_right}};
+            }
+        }
+    }
     const Eigen::Vector2d port(
         0.5 * (tri.beacons.at(b_left).x() + tri.beacons.at(b_right).x()), h_c);
     append_leg(port, {b_left, b_right}, std::nullopt, "root");
@@ -394,8 +406,9 @@ inline RouteBMove dualWithdrawalMove(
     NodeId node,
     double h_c,
     const Eigen::Vector2d& berth_pos,
-    const std::pair<NodeId, NodeId>& berth_parents) {
-    auto spine = dualSpineToPortLegs(tri, node, h_c);
+    const std::pair<NodeId, NodeId>& berth_parents,
+    bool direct_corridor_port = false) {
+    auto spine = dualSpineToPortLegs(tri, node, h_c, direct_corridor_port);
     auto legs = std::move(spine.legs);
     auto c_legs = coastLegs(spine.port.x(), berth_pos.x(), h_c, tri);
     legs.insert(legs.end(), c_legs.begin(), c_legs.end());
@@ -509,7 +522,8 @@ inline RouteBTriangulation buildStaggeredTriangulation(
     double dy,
     double h_b_m = 100.0,
     double h_c_m = 140.0,
-    double berth_spacing_m = 60.0) {
+    double berth_spacing_m = 60.0,
+    const std::vector<bool>& mirror_units = {}) {
     if (beacon_xs.size() < 2 || units.size() + 1 != beacon_xs.size()) {
         throw std::invalid_argument("invalid staggered triangulation beacon/unit count");
     }
@@ -527,11 +541,15 @@ inline RouteBTriangulation buildStaggeredTriangulation(
         if (!(span > 0.0 && h1 > 0.5 * span && dy > 0.0 && h1 * dy < 0.25 * span * span)) {
             throw std::invalid_argument("staggered triangulation violates acute conditions");
         }
-        std::vector<NodeId> chain = {tri.beacon_ids[r], tri.beacon_ids[r + 1]};
+        const bool mirror = (r < mirror_units.size() && mirror_units[r]);
+        std::vector<NodeId> chain = mirror
+            ? std::vector<NodeId>{tri.beacon_ids[r + 1], tri.beacon_ids[r]}
+            : std::vector<NodeId>{tri.beacon_ids[r], tri.beacon_ids[r + 1]};
         for (NodeId nid : units[r]) chain.push_back(nid);
         for (std::size_t j = 1; j <= units[r].size(); ++j) {
             const NodeId nid = units[r][j - 1];
-            const double x = beacon_xs[r] + ((j % 2 == 1) ? 0.5 * span : span);
+            const double even_x = mirror ? beacon_xs[r] : beacon_xs[r + 1];
+            const double x = (j % 2 == 1) ? (beacon_xs[r] + 0.5 * span) : even_x;
             const double y = h1 + static_cast<double>(j - 1) * dy;
             tri.mobile_ids.push_back(nid);
             tri.positions[nid] = {x, y};
@@ -620,7 +638,8 @@ inline std::set<NodeId> maximalSharedPrefix(
 
 inline std::vector<RouteBMove> planLabelledTransfer(
     const RouteBTriangulation& source_tri,
-    const RouteBTriangulation& target_tri) {
+    const RouteBTriangulation& target_tri,
+    bool direct_corridor_port = false) {
     const auto prefix = maximalSharedPrefix(source_tri, target_tri);
     std::vector<NodeId> moving_ids;
     for (NodeId u : source_tri.mobile_ids) {
@@ -656,20 +675,23 @@ inline std::vector<RouteBMove> planLabelledTransfer(
     for (auto it = src_topo.rbegin(); it != src_topo.rend(); ++it) {
         if (prefix.count(*it) != 0) continue;
         moves.push_back(route_b_planner_detail::dualWithdrawalMove(
-            source_tri, *it, source_tri.h_c_m, berth_pos.at(*it), berth_par.at(*it)));
+            source_tri, *it, source_tri.h_c_m, berth_pos.at(*it), berth_par.at(*it),
+            direct_corridor_port));
     }
     for (NodeId nid : dst_topo) {
         if (prefix.count(nid) != 0) continue;
         moves.push_back(route_b_planner_detail::invertWithdrawalToInstallation(
             route_b_planner_detail::dualWithdrawalMove(
-                target_tri, nid, target_tri.h_c_m, berth_pos.at(nid), berth_par.at(nid))));
+                target_tri, nid, target_tri.h_c_m, berth_pos.at(nid), berth_par.at(nid),
+                direct_corridor_port)));
     }
     return moves;
 }
 
 inline std::pair<std::vector<RouteBMove>, RouteBTriangulation> planDirectMatchedTransfer(
     const RouteBTriangulation& source_tri,
-    const RouteBTriangulation& target_tri) {
+    const RouteBTriangulation& target_tri,
+    bool direct_corridor_port = false) {
     const auto src_topo = route_b_planner_detail::topologicalOrder(source_tri.parents, source_tri.beacons);
     const auto dst_topo = route_b_planner_detail::topologicalOrder(target_tri.parents, target_tri.beacons);
 
@@ -726,11 +748,13 @@ inline std::pair<std::vector<RouteBMove>, RouteBTriangulation> planDirectMatched
     std::map<NodeId, route_b_planner_detail::DualSpineResult> dst_spines;
     std::set<std::pair<NodeId, NodeId>> src_intervals, dst_intervals;
     for (NodeId u : rem_src) {
-        src_spines[u] = route_b_planner_detail::dualSpineToPortLegs(source_tri, u, source_tri.h_c_m);
+        src_spines[u] = route_b_planner_detail::dualSpineToPortLegs(
+            source_tri, u, source_tri.h_c_m, direct_corridor_port);
         src_intervals.insert(src_spines[u].root_beacons);
     }
     for (NodeId v : rem_dst) {
-        dst_spines[v] = route_b_planner_detail::dualSpineToPortLegs(target_tri, v, target_tri.h_c_m);
+        dst_spines[v] = route_b_planner_detail::dualSpineToPortLegs(
+            target_tri, v, target_tri.h_c_m, direct_corridor_port);
         dst_intervals.insert(dst_spines[v].root_beacons);
     }
 
@@ -773,14 +797,14 @@ inline std::pair<std::vector<RouteBMove>, RouteBTriangulation> planDirectMatched
         }
     }
     if (!disjoint) {
-        return {planLabelledTransfer(source_tri, relabeled_dst), relabeled_dst};
+        return {planLabelledTransfer(source_tri, relabeled_dst, direct_corridor_port), relabeled_dst};
     }
 
     std::vector<RouteBMove> moves;
     for (NodeId u : rem_src) {
         const auto& src_sp = src_spines.at(u);
         const auto dst_sp = route_b_planner_detail::dualSpineToPortLegs(
-            relabeled_dst, u, source_tri.h_c_m);
+            relabeled_dst, u, source_tri.h_c_m, direct_corridor_port);
         auto full_legs = src_sp.legs;
         const auto coast = route_b_planner_detail::coastLegs(
             src_sp.port.x(), dst_sp.port.x(), source_tri.h_c_m, source_tri);

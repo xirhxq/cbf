@@ -4,7 +4,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-${REPO_ROOT}/build}"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/outputs/sim}"
-MODE="${1:-all}"
+JOBS="${JOBS:-8}"
+MODE="${1:-paper}"
 
 mkdir -p "${OUT_DIR}"
 
@@ -13,7 +14,7 @@ cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" \
   -DENABLE_PIQP=ON \
   -DGRAND_FINALE_SOLVER_PROFILE=piqp
 
-FAST_TEST_TARGETS=(
+CORE_TEST_TARGETS=(
   testDistanceRangeAvailability
   testInterimMasterDekf
   testReferenceEligibility
@@ -27,69 +28,139 @@ FAST_TEST_TARGETS=(
   testRouteBCbf2026AndMinimalGating
   testRouteBPolarEntry
   testRouteBPipelinedTransitions
+  testRouteBYawControl
+  testRouteBPiqpSolver
+  testRouteBWave9Validations
+  testRouteBSpeedAndMergeTrial20261127
+  testRouteBUnifiedAiPilot20261127
+  testRouteBProbes20261127
+)
+
+EXTENDED_TEST_TARGETS=(
+  "${CORE_TEST_TARGETS[@]}"
   testRouteBTwoRegimeMissions
   testRouteBMultiseedMonteCarlo
   testRouteBGeometryClosedLoopContrast
   testRouteBNonuniformPentagon
   testRouteBMissionSnapshots
   testRouteBCoverageAcceleration
-  testRouteBYawControl
-  testRouteBPiqpSolver
-  testRouteBWave9Validations
-)
-
-ALL_TEST_TARGETS=(
-  "${FAST_TEST_TARGETS[@]}"
-  testRouteBRegime2Breakeven
+  testRouteBWave10Validations
+  testRouteBWave11Validations
+  testRouteBPendingComparisons20261126
 )
 
 run_tests() {
   local -a targets=("$@")
-  cmake --build "${BUILD_DIR}" -j8 --target "${targets[@]}"
+  cmake --build "${BUILD_DIR}" -j"${JOBS}" --target "${targets[@]}"
   for t in "${targets[@]}"; do
     echo "=== Running ${t} ==="
     "${BUILD_DIR}/${t}"
   done
 }
 
-run_tdd7_parallel() {
-  local -a pids=()
-  for arm in nom_stay nom_switch deg_stay deg_switch; do
-    "${BUILD_DIR}/GrandFinaleRouteBRunner" --output-dir "${OUT_DIR}" --mode tdd7_arm --arm "${arm}" &
-    pids+=("$!")
-  done
-  for pid in "${pids[@]}"; do
-    wait "${pid}"
-  done
-  "${BUILD_DIR}/GrandFinaleRouteBRunner" --output-dir "${OUT_DIR}" --mode tdd7_merge
+build_runner() {
+  cmake --build "${BUILD_DIR}" -j"${JOBS}" --target GrandFinaleRouteBRunner
+}
+
+run_direct_merge_6uav() {
+  "${BUILD_DIR}/GrandFinaleRouteBRunner" \
+    --output-dir "${OUT_DIR}" \
+    --mode direct_merge_6uav_20261127
+}
+
+run_deep_offshore() {
+  "${BUILD_DIR}/GrandFinaleRouteBRunner" \
+    --mode unified_ai_pilot_20261127 \
+    --scenario pilot_deep_offshore_77_to_14 \
+    --channel nominal \
+    --estimator sci_det4d_all \
+    --out "${OUT_DIR}/conf_deep_offshore_sci.json" \
+    --draw-dir "${OUT_DIR}/videos/deep_offshore_sci" \
+    --draw-dt 0.5
+}
+
+run_small_belt() {
+  "${BUILD_DIR}/GrandFinaleRouteBRunner" \
+    --mode unified_ai_pilot_20261127 \
+    --scenario pilot_small_belt_14_k7 \
+    --channel nominal \
+    --estimator sci_det4d_all \
+    --out "${OUT_DIR}/conf_small_belt_sci.json"
+}
+
+run_super_belt() {
+  "${BUILD_DIR}/GrandFinaleRouteBRunner" \
+    --mode unified_ai_pilot_20261127 \
+    --scenario pilot_super_belt_14_k7 \
+    --channel nominal \
+    --estimator sci_det4d_all \
+    --out "${OUT_DIR}/conf_super_belt_sci.json"
+}
+
+run_parallel_p1() {
+  "${BUILD_DIR}/GrandFinaleRouteBRunner" \
+    --mode unified_ai_pilot_20261127 \
+    --scenario pilot_parallel_2x12_to_6x4 \
+    --channel nominal \
+    --passes 1 \
+    --estimator sci_det4d_all \
+    --out "${OUT_DIR}/conf_parallel_2x12_6x4_p1_sci.json"
+}
+
+run_parallel_p3() {
+  "${BUILD_DIR}/GrandFinaleRouteBRunner" \
+    --mode unified_ai_pilot_20261127 \
+    --scenario pilot_parallel_2x12_to_6x4 \
+    --channel nominal \
+    --passes 3 \
+    --estimator sci_det4d_all \
+    --out "${OUT_DIR}/conf_parallel_2x12_6x4_p3_sci.json" \
+    --draw-dir "${OUT_DIR}/videos/parallel_2x12_6x4_p3_sci" \
+    --draw-dt 0.5
 }
 
 case "${MODE}" in
   tests)
-    run_tests "${FAST_TEST_TARGETS[@]}"
+    run_tests "${CORE_TEST_TARGETS[@]}"
     ;;
   tests_full)
-    run_tests "${ALL_TEST_TARGETS[@]}"
+    run_tests "${EXTENDED_TEST_TARGETS[@]}"
     ;;
-  tdd7|tdd7_parallel)
-    cmake --build "${BUILD_DIR}" -j8 --target GrandFinaleRouteBRunner
-    run_tdd7_parallel
+  paper)
+    build_runner
+    run_direct_merge_6uav
+    run_deep_offshore
+    run_small_belt
+    run_super_belt
+    run_parallel_p1
+    run_parallel_p3
     ;;
-  all)
-    cmake --build "${BUILD_DIR}" -j8 --target GrandFinaleRouteBRunner
-    for campaign in tdd5_pinball tdd5_multiscale tdd6 tdd8 tdd9 tdd10; do
-      "${BUILD_DIR}/GrandFinaleRouteBRunner" --output-dir "${OUT_DIR}" --mode "${campaign}"
-    done
-    run_tdd7_parallel
-    "${BUILD_DIR}/GrandFinaleRouteBRunner" --output-dir "${OUT_DIR}" --mode tdd7_snapshots
-    "${BUILD_DIR}/GrandFinaleRouteBRunner" --output-dir "${OUT_DIR}" --mode wave9_validations
+  direct_merge_6uav)
+    build_runner
+    run_direct_merge_6uav
     ;;
-  tdd5_pinball|tdd5_multiscale|tdd6|tdd8|tdd9|tdd10|tdd7_snapshots)
-    cmake --build "${BUILD_DIR}" -j8 --target GrandFinaleRouteBRunner
-    "${BUILD_DIR}/GrandFinaleRouteBRunner" --output-dir "${OUT_DIR}" --mode "${MODE}"
+  deep_offshore)
+    build_runner
+    run_deep_offshore
+    ;;
+  small_belt)
+    build_runner
+    run_small_belt
+    ;;
+  super_belt)
+    build_runner
+    run_super_belt
+    ;;
+  parallel_p1)
+    build_runner
+    run_parallel_p1
+    ;;
+  parallel_p3)
+    build_runner
+    run_parallel_p3
     ;;
   *)
-    echo "Usage: $0 {tests|tests_full|all|tdd5_pinball|tdd5_multiscale|tdd6|tdd7|tdd7_parallel|tdd7_snapshots|tdd8|tdd9|tdd10|wave9_validations}" >&2
+    echo "Usage: $0 {paper|tests|tests_full|direct_merge_6uav|deep_offshore|small_belt|super_belt|parallel_p1|parallel_p3}" >&2
     exit 2
     ;;
 esac

@@ -2,6 +2,7 @@
 
 #include "world/world"
 
+#include <chrono>
 #include <cmath>
 #include <stdexcept>
 #include <utility>
@@ -55,7 +56,9 @@ public:
         const Point& truth_position,
         const Point& estimated_position,
         double error_bound_m,
-        double sensor_radius_m) {
+        double sensor_radius_m,
+        double* out_certified_wall_s = nullptr,
+        double* out_truth_wall_s = nullptr) {
         if (!std::isfinite(truth_position.x) ||
             !std::isfinite(truth_position.y) ||
             !std::isfinite(estimated_position.x) ||
@@ -65,38 +68,65 @@ public:
             throw std::invalid_argument("invalid coverage observation");
         }
         const double r_bound = sensor_radius_m + 1.0e-6;
-        const double x_min_box = std::min(truth_position.x, estimated_position.x) - r_bound;
-        const double x_max_box = std::max(truth_position.x, estimated_position.x) + r_bound;
-        const double y_min_box = std::min(truth_position.y, estimated_position.y) - r_bound;
-        const double y_max_box = std::max(truth_position.y, estimated_position.y) + r_bound;
-        const auto [ix_min, ix_max, iy_min, iy_max] =
-            clampedIndexBox(x_min_box, x_max_box, y_min_box, y_max_box);
         const double r_bound_2 = (sensor_radius_m + 1.0e-12) * (sensor_radius_m + 1.0e-12);
-        for (int x = ix_min; x <= ix_max; ++x) {
-            const double cx = truth_.getCellCenterX(x);
-            for (int y = iy_min; y <= iy_max; ++y) {
-                const int idx = truth_.getIndex(x, y);
-                if (truth_.vis[idx] && certified_.vis[idx]) continue;
-                const double cy = truth_.getCellCenterY(y);
+
+        // 1. Simulator-only truth grid update
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto [ix_min, ix_max, iy_min, iy_max] = clampedIndexBox(
+                truth_position.x - r_bound, truth_position.x + r_bound,
+                truth_position.y - r_bound, truth_position.y + r_bound);
+            for (int x = ix_min; x <= ix_max; ++x) {
+                const double cx = truth_.getCellCenterX(x);
                 const double tdx = cx - truth_position.x;
-                const double tdy = cy - truth_position.y;
-                if (!truth_.vis[idx] && tdx * tdx + tdy * tdy <= r_bound_2) {
-                    const double truth_distance = std::hypot(tdx, tdy);
-                    if (truth_distance <= sensor_radius_m) {
+                const double tdx2 = tdx * tdx;
+                if (tdx2 > r_bound_2) continue;
+                for (int y = iy_min; y <= iy_max; ++y) {
+                    const int idx = truth_.getIndex(x, y);
+                    if (truth_.vis[idx]) continue;
+                    const double tdy = truth_.getCellCenterY(y) - truth_position.y;
+                    if (tdx2 + tdy * tdy <= r_bound_2 && std::hypot(tdx, tdy) <= sensor_radius_m) {
                         truth_.vis[idx] = true;
                         if (truth_.valid[idx]) ++truth_covered_count_;
                     }
                 }
-                const double edx = cx - estimated_position.x;
-                const double edy = cy - estimated_position.y;
-                if (!certified_.vis[idx] && edx * edx + edy * edy <= r_bound_2) {
-                    const double estimated_distance = std::hypot(edx, edy);
-                    if (estimated_distance + error_bound_m + cell_half_diagonal_
-                        <= sensor_radius_m) {
-                        certified_.vis[idx] = true;
-                        if (certified_.valid[idx]) ++certified_covered_count_;
+            }
+            if (out_truth_wall_s != nullptr) {
+                *out_truth_wall_s = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - t0).count();
+            }
+        }
+
+        // 2. Onboard per-UAV certified grid update
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            const double max_est = sensor_radius_m - error_bound_m - cell_half_diagonal_;
+            if (max_est >= 0.0) {
+                const auto [ix_min, ix_max, iy_min, iy_max] = clampedIndexBox(
+                    estimated_position.x - (max_est + 1.0e-6),
+                    estimated_position.x + (max_est + 1.0e-6),
+                    estimated_position.y - (max_est + 1.0e-6),
+                    estimated_position.y + (max_est + 1.0e-6));
+                for (int x = ix_min; x <= ix_max; ++x) {
+                    const double cx = certified_.getCellCenterX(x);
+                    const double edx = cx - estimated_position.x;
+                    const double edx2 = edx * edx;
+                    if (edx2 > r_bound_2) continue;
+                    for (int y = iy_min; y <= iy_max; ++y) {
+                        const int idx = certified_.getIndex(x, y);
+                        if (certified_.vis[idx]) continue;
+                        const double edy = certified_.getCellCenterY(y) - estimated_position.y;
+                        if (edx2 + edy * edy <= r_bound_2 &&
+                            std::hypot(edx, edy) + error_bound_m + cell_half_diagonal_ <= sensor_radius_m) {
+                            certified_.vis[idx] = true;
+                            if (certified_.valid[idx]) ++certified_covered_count_;
+                        }
                     }
                 }
+            }
+            if (out_certified_wall_s != nullptr) {
+                *out_certified_wall_s = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - t0).count();
             }
         }
     }
@@ -108,7 +138,9 @@ public:
         double inner_radius_m,
         double outer_radius_m,
         double half_angle_rad,
-        double heading_rad) {
+        double heading_rad,
+        double* out_certified_wall_s = nullptr,
+        double* out_truth_wall_s = nullptr) {
         if (!std::isfinite(truth_position.x) ||
             !std::isfinite(truth_position.y) ||
             !std::isfinite(estimated_position.x) ||
@@ -129,72 +161,93 @@ public:
                 std::cos(bearing-heading_rad)));
         };
         const double r_bound = outer_radius_m + 1.0e-6;
-        const double x_min_box = std::min(truth_position.x, estimated_position.x) - r_bound;
-        const double x_max_box = std::max(truth_position.x, estimated_position.x) + r_bound;
-        const double y_min_box = std::min(truth_position.y, estimated_position.y) - r_bound;
-        const double y_max_box = std::max(truth_position.y, estimated_position.y) + r_bound;
-        const auto [ix_min, ix_max, iy_min, iy_max] =
-            clampedIndexBox(x_min_box, x_max_box, y_min_box, y_max_box);
         const double max_truth_r = outer_radius_m + 1e-12;
         const double max_truth_r2 = max_truth_r * max_truth_r;
         const double max_est = outer_radius_m + 1e-12 - reserve;
         const double max_est_2 = max_est >= 0.0 ? max_est * max_est : -1.0;
 
-        for (int x=ix_min; x<=ix_max; ++x) {
-            const double cx = truth_.getCellCenterX(x);
-            if (cx < x_min_box || cx > x_max_box) continue;
-            for (int y=iy_min; y<=iy_max; ++y) {
-                const int idx = truth_.getIndex(x, y);
-                if (!truth_.valid[idx] || (truth_.vis[idx] && certified_.vis[idx])) continue;
-                const double cy = truth_.getCellCenterY(y);
-                if (cy < y_min_box || cy > y_max_box) continue;
-
-                const double truth_dx = cx-truth_position.x;
-                const double truth_dy = cy-truth_position.y;
-                const double truth_d2 = truth_dx*truth_dx + truth_dy*truth_dy;
-                const bool in_truth_disk = !truth_.vis[idx] && (truth_d2 <= max_truth_r2);
-
-                const double estimated_dx = cx-estimated_position.x;
-                const double estimated_dy = cy-estimated_position.y;
-                const bool in_est_disk = !certified_.vis[idx] && (max_est >= 0.0) &&
-                    (estimated_dx*estimated_dx + estimated_dy*estimated_dy <= max_est_2);
-
-                if (!in_truth_disk && !in_est_disk) continue;
-
-                if (in_truth_disk) {
+        // 1. Simulator-only truth sector update
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            const double tx_min = truth_position.x - r_bound;
+            const double tx_max = truth_position.x + r_bound;
+            const double ty_min = truth_position.y - r_bound;
+            const double ty_max = truth_position.y + r_bound;
+            const auto [ix_min, ix_max, iy_min, iy_max] =
+                clampedIndexBox(tx_min, tx_max, ty_min, ty_max);
+            for (int x = ix_min; x <= ix_max; ++x) {
+                const double cx = truth_.getCellCenterX(x);
+                const double truth_dx = cx - truth_position.x;
+                const double tdx2 = truth_dx * truth_dx;
+                if (tdx2 > max_truth_r2) continue;
+                for (int y = iy_min; y <= iy_max; ++y) {
+                    const int idx = truth_.getIndex(x, y);
+                    if (!truth_.valid[idx] || truth_.vis[idx]) continue;
+                    const double truth_dy = truth_.getCellCenterY(y) - truth_position.y;
+                    const double truth_d2 = tdx2 + truth_dy * truth_dy;
+                    if (truth_d2 > max_truth_r2) continue;
                     const double truth_distance = std::sqrt(truth_d2);
-                    if (truth_distance >= inner_radius_m-1e-12 &&
-                        truth_distance <= outer_radius_m+1e-12) {
+                    if (truth_distance >= inner_radius_m - 1e-12 &&
+                        truth_distance <= outer_radius_m + 1e-12) {
                         const bool truth_angle = truth_distance <= 1e-12 ||
-                            angular_error(truth_dy,truth_dx) <= half_angle_rad+1e-12;
+                            angular_error(truth_dy, truth_dx) <= half_angle_rad + 1e-12;
                         if (truth_angle) {
                             truth_.vis[idx] = true;
                             ++truth_covered_count_;
                         }
                     }
                 }
+            }
+            if (out_truth_wall_s != nullptr) {
+                *out_truth_wall_s = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - t0).count();
+            }
+        }
 
-                if (in_est_disk) {
-                    const double estimated_distance = std::hypot(estimated_dx,estimated_dy);
-                    const bool radial_containment =
-                        estimated_distance+reserve <= outer_radius_m+1e-12 &&
-                        (inner_radius_m <= 1e-12 ||
-                         estimated_distance-reserve >= inner_radius_m-1e-12);
-                    if (radial_containment) {
-                        bool angular_containment = half_angle_rad >= M_PI-1e-12;
-                        if (!angular_containment && estimated_distance > reserve) {
-                            const double angular_reserve = std::asin(std::min(
-                                1.0,reserve/estimated_distance));
-                            angular_containment =
-                                angular_error(estimated_dy,estimated_dx)+angular_reserve
-                                <= half_angle_rad+1e-12;
-                        }
-                        if (angular_containment) {
-                            certified_.vis[idx] = true;
-                            ++certified_covered_count_;
+        // 2. Onboard per-UAV certified sector update (strictly R = outer_radius_m local box)
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            if (max_est >= 0.0) {
+                const double est_box_r = max_est + 1.0e-6;
+                const auto [ix_min, ix_max, iy_min, iy_max] = clampedIndexBox(
+                    estimated_position.x - est_box_r, estimated_position.x + est_box_r,
+                    estimated_position.y - est_box_r, estimated_position.y + est_box_r);
+                for (int x = ix_min; x <= ix_max; ++x) {
+                    const double cx = certified_.getCellCenterX(x);
+                    const double estimated_dx = cx - estimated_position.x;
+                    const double edx2 = estimated_dx * estimated_dx;
+                    if (edx2 > max_est_2) continue;
+                    for (int y = iy_min; y <= iy_max; ++y) {
+                        const int idx = certified_.getIndex(x, y);
+                        if (!certified_.valid[idx] || certified_.vis[idx]) continue;
+                        const double estimated_dy = certified_.getCellCenterY(y) - estimated_position.y;
+                        const double est_d2 = edx2 + estimated_dy * estimated_dy;
+                        if (est_d2 > max_est_2) continue;
+                        const double estimated_distance = std::hypot(estimated_dx, estimated_dy);
+                        const bool radial_containment =
+                            estimated_distance + reserve <= outer_radius_m + 1e-12 &&
+                            (inner_radius_m <= 1e-12 ||
+                             estimated_distance - reserve >= inner_radius_m - 1e-12);
+                        if (radial_containment) {
+                            bool angular_containment = half_angle_rad >= M_PI - 1e-12;
+                            if (!angular_containment && estimated_distance > reserve) {
+                                const double angular_reserve = std::asin(std::min(
+                                    1.0, reserve / estimated_distance));
+                                angular_containment =
+                                    angular_error(estimated_dy, estimated_dx) + angular_reserve
+                                    <= half_angle_rad + 1e-12;
+                            }
+                            if (angular_containment) {
+                                certified_.vis[idx] = true;
+                                ++certified_covered_count_;
+                            }
                         }
                     }
                 }
+            }
+            if (out_certified_wall_s != nullptr) {
+                *out_certified_wall_s = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - t0).count();
             }
         }
     }
@@ -245,6 +298,12 @@ public:
         truth_.vis=state.truth;
         certified_.vis=state.certified;
         recomputeCoveredCounts();
+    }
+    void resetCoverageForNextPass() {
+        std::fill(truth_.vis.begin(), truth_.vis.end(), false);
+        std::fill(certified_.vis.begin(), certified_.vis.end(), false);
+        truth_covered_count_ = 0;
+        certified_covered_count_ = 0;
     }
 
 private:

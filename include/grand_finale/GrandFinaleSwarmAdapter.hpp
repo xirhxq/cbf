@@ -9,6 +9,7 @@
 #include "grand_finale/BoundarySoftNominalSelector.hpp"
 #include "grand_finale/CertifiedCoverageTracker.hpp"
 #include "grand_finale/InterimMasterDekf.hpp"
+#include "grand_finale/LocalSecondOrderSciEstimator.hpp"
 #include "grand_finale/GurobiTopologySolver.hpp"
 #include "grand_finale/HighsTopologySolver.hpp"
 #include "grand_finale/InformationGateDiagnostic.hpp"
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -87,6 +89,11 @@ inline double posteriorPairPositionTube(
 enum class RangeMeasurementScope {
     AllWithinCutoff,
     ActiveTopologyAndAuxiliary
+};
+
+enum class EstimatorMode {
+    InterimMasterDekf,
+    LocalSecondOrderSci
 };
 
 struct GrandFinaleSwarmAdapterConfig {
@@ -279,6 +286,10 @@ struct GrandFinaleSwarmAdapterConfig {
     bool minimal_runtime_gating = false;
     RangeMeasurementScope range_measurement_scope =
         RangeMeasurementScope::AllWithinCutoff;
+    EstimatorMode estimator_mode = EstimatorMode::InterimMasterDekf;
+    bool sci_use_active_dag_only = false;
+    SciObjective sci_objective = SciObjective::PositionTrace2D;
+    bool skip_legacy_swarm_ground_truth_grid = false;
     double sensor_radius_m = 1.6;
     CoverageFootprintKind coverage_footprint_kind =
         CoverageFootprintKind::Circular;
@@ -359,6 +370,7 @@ struct GrandFinaleDynamicPairDiagnostic {
 struct GrandFinaleSwarmStep {
     bool advanced = false;
     std::string reason;
+    std::string failure_detail;
     SupervisorMode mode = SupervisorMode::Search;
     std::uint64_t estimator_version_before = 0;
     std::uint64_t estimator_version_after = 0;
@@ -383,11 +395,13 @@ struct GrandFinaleSwarmStep {
     double qp_wall_s = 0.0;
     double qp_solve_only_wall_s = 0.0;
     double estimator_wall_s = 0.0;
+    double observe_truth_wall_s = 0.0;
     double tick_wall_s = 0.0;
     std::size_t scheduled_range_packet_count = 0;
     std::size_t accepted_range_packet_count = 0;
     std::vector<double> per_uav_qp_solve_s;
     std::vector<double> per_uav_qp_total_s;
+    std::vector<double> per_uav_observe_sector_s;
     CanonicalGammaFeedbackWork gamma_policy_work;
     std::map<NodeId, Eigen::Vector2d> applied_controls;
     std::map<NodeId,BoundarySoftQpResult> boundary_soft_nominal;
@@ -585,6 +599,7 @@ public:
           fixed_positions_(std::move(fixed_positions)),
           config_(config),
           estimator_(initialEstimates(), fixed_positions_),
+          sci_estimator_(initialEstimates(), fixed_positions_),
           coverage_(swarm.gridWorldGroundTruth),
           supervisor_({config_.minimum_dwell_s, 0.05, 0.1}) {
         if (mobile_ids_.size() != swarm_.robots.size())
@@ -759,13 +774,15 @@ public:
         swarm_.prepareCertifiedControlStep(
             config_.boundary.policy!=BoundaryPolicy::None);
         applyDeterministicRangeBatch();
-        const JointEstimateSnapshot snapshot = estimator_.reconstructForAudit();
+        const JointEstimateSnapshot snapshot = reconstructEstimateForAudit();
         observeCoverageSnapshot(snapshot);
-        swarm_.observeGridWorldAtCurrentState();
+        if (!config_.skip_legacy_swarm_ground_truth_grid) {
+            swarm_.observeGridWorldAtCurrentState();
+        }
         stage_zero_initialized_ = true;
         result.initialized = true;
         result.reason = "initialized";
-        result.estimator_version = estimator_.version();
+        result.estimator_version = estimatorVersion();
         result.truth_coverage = coverage_.truthFraction();
         result.certified_coverage = coverage_.certifiedFraction();
         return result;
@@ -776,11 +793,11 @@ public:
         GrandFinaleSwarmStep metrics;
         metrics.mode = supervisor_.mode();
         metrics.topology_version = supervisor_.topologyVersion();
-        metrics.estimator_version_before = estimator_.version();
+        metrics.estimator_version_before = estimatorVersion();
         swarm_.prepareCertifiedControlStep(
             config_.boundary.policy!=BoundaryPolicy::None);
-        const JointEstimateSnapshot snapshot = estimator_.reconstructForAudit();
-        const std::uint64_t snapshot_version = estimator_.version();
+        const JointEstimateSnapshot snapshot = reconstructEstimateForAudit();
+        const std::uint64_t snapshot_version = estimatorVersion();
         auto task_nominal = nominal_override_.has_value()
             ? *nominal_override_
             : nominalControls(metrics.mode, snapshot);
@@ -839,6 +856,26 @@ public:
         metrics.gamma_policy_work=feedback_batch.work;
         metrics.compute_profile.merge(feedback_batch.compute_profile);
         if (!feedback_batch.valid) {
+            std::ostringstream detail_os;
+            for (NodeId owner : mobile_ids_) {
+                if (feedback_batch.stages.count(owner) != 0) continue;
+                const auto cur = solveCanonicalGammaStar(
+                    feedback_batch.current_rows, owner, config_.acceleration_half_box);
+                detail_os << "failed_owner=" << owner << " gamma=" << cur.gamma
+                          << " u_mm=(" << cur.accelX << "," << cur.accelY << ")";
+                const Eigen::Vector2d u_mm(cur.accelX, cur.accelY);
+                for (const auto& r : feedback_batch.current_rows) {
+                    if (r.owner != owner) continue;
+                    const double m = r.margin(u_mm);
+                    if (m <= cur.gamma + 0.5) {
+                        detail_os << " [row=" << r.id << " m=" << m
+                                  << " h=" << r.barrier_h << " psi1=" << r.barrier_psi1
+                                  << " rho_v=" << r.velocity_uncertainty_reserve_mps << "]";
+                    }
+                }
+                break;
+            }
+            metrics.failure_detail = detail_os.str();
             metrics.reason=feedback_batch.reason==
                     "current_canonical_row_rebuild_failed"
                 ? "snapshot_robust_hard_row_invalid"
@@ -965,7 +1002,8 @@ public:
             config_.dt_s, certified_controls, yaw_rate_override_,
             config_.speed_limit_mps>0.0
                 ?std::optional<double>(config_.speed_limit_mps)
-                :std::nullopt,(config_.speed_preflight_demoted||config_.speed_rows_removed)?std::optional<double>(config_.speed_preflight_fuse_mps):std::nullopt);
+                :std::nullopt,(config_.speed_preflight_demoted||config_.speed_rows_removed)?std::optional<double>(config_.speed_preflight_fuse_mps):std::nullopt,
+            !config_.skip_legacy_swarm_ground_truth_grid);
         metrics.compute_profile.record(
             Task10p11ComputePhase::PlantPreflightZoh,
             std::chrono::duration<double>(
@@ -979,7 +1017,7 @@ public:
 
         const auto estimator_started=std::chrono::steady_clock::now();
         for (NodeId owner : mobile_ids_) {
-            estimator_.propagateLocal(
+            propagateEstimatorLocal(
                 owner, applied.at(static_cast<int>(owner)), config_.dt_s,
                 config_.estimator_acceleration_variance);
         }
@@ -992,8 +1030,9 @@ public:
         metrics.compute_profile.record(
             Task10p11ComputePhase::OnlineEstimator,
             estimator_elapsed, true);
-        const JointEstimateSnapshot after = estimator_.reconstructForAudit();
-        metrics.outside_observer_new_truth_cells=observeCoverageSnapshot(after);
+        const JointEstimateSnapshot after = reconstructEstimateForAudit();
+        metrics.outside_observer_new_truth_cells = observeCoverageSnapshot(
+            after, &metrics.per_uav_observe_sector_s, &metrics.observe_truth_wall_s);
         metrics.certified_control_count = applied.size();
         for (const auto& [id, control] : applied)
             metrics.applied_controls[static_cast<NodeId>(id)] = control;
@@ -1001,7 +1040,7 @@ public:
             for (const auto& [id,rate] : *yaw_rate_override_)
                 metrics.applied_yaw_rates_radps[static_cast<NodeId>(id)]=rate;
         }
-        metrics.estimator_version_after = estimator_.version();
+        metrics.estimator_version_after = estimatorVersion();
         metrics.truth_coverage = coverage_.truthFraction();
         metrics.certified_coverage = coverage_.certifiedFraction();
         metrics.reason = "advanced";
@@ -1019,7 +1058,7 @@ public:
         GrandFinaleSwarmStep rejected;
         rejected.mode = supervisor_.mode();
         rejected.topology_version = supervisor_.topologyVersion();
-        rejected.estimator_version_before = estimator_.version();
+        rejected.estimator_version_before = estimatorVersion();
         if (nominal.size() != mobile_ids_.size()) {
             rejected.reason = "primitive_nominal_incomplete";
             return rejected;
@@ -1071,8 +1110,8 @@ public:
 
         swarm_.prepareCertifiedControlStep(
             config_.boundary.policy!=BoundaryPolicy::None);
-        const JointEstimateSnapshot snapshot=estimator_.reconstructForAudit();
-        const std::uint64_t snapshot_version=estimator_.version();
+        const JointEstimateSnapshot snapshot=reconstructEstimateForAudit();
+        const std::uint64_t snapshot_version=estimatorVersion();
         std::vector<CanonicalHardRow> full_rows;
         try {
             full_rows=buildCanonicalHardRows(
@@ -1152,17 +1191,18 @@ public:
             config_.dt_s,applied,yaw_batch,
             config_.speed_limit_mps>0.0
                 ?std::optional<double>(config_.speed_limit_mps)
-                :std::nullopt,(config_.speed_preflight_demoted||config_.speed_rows_removed)?std::optional<double>(config_.speed_preflight_fuse_mps):std::nullopt);
+                :std::nullopt,(config_.speed_preflight_demoted||config_.speed_rows_removed)?std::optional<double>(config_.speed_preflight_fuse_mps):std::nullopt,
+            !config_.skip_legacy_swarm_ground_truth_grid);
         if (!physical.advanced) {
             result.reason=physical.reason;
             return result;
         }
         for (NodeId owner:mobile_ids_)
-            estimator_.propagateLocal(owner,
+            propagateEstimatorLocal(owner,
                 applied.at(static_cast<int>(owner)),config_.dt_s,
                 config_.estimator_acceleration_variance);
         applyDeterministicRangeBatch();
-        const auto after=estimator_.reconstructForAudit();
+        const auto after=reconstructEstimateForAudit();
         observeCoverageSnapshot(after);
         result.truth_coverage=coverage_.truthFraction();
         result.certified_coverage=coverage_.certifiedFraction();
@@ -1177,7 +1217,7 @@ public:
         GrandFinaleSwarmStep rejected;
         rejected.mode = supervisor_.mode();
         rejected.topology_version = supervisor_.topologyVersion();
-        rejected.estimator_version_before = estimator_.version();
+        rejected.estimator_version_before = estimatorVersion();
         if (yaw_rates.size()!=mobile_ids_.size()) {
             rejected.reason="yaw_rate_batch_incomplete";
             return rejected;
@@ -1211,7 +1251,7 @@ public:
         GrandFinaleSwarmStep metrics;
         metrics.mode = supervisor_.mode();
         metrics.topology_version = supervisor_.topologyVersion();
-        metrics.estimator_version_before = estimator_.version();
+        metrics.estimator_version_before = estimatorVersion();
         metrics.dynamic_pair.attempted = true;
         metrics.dynamic_pair.pair_base_id = request.pair_base_id;
         metrics.dynamic_pair.first_owner = request.first_owner;
@@ -1238,8 +1278,8 @@ public:
 
         swarm_.prepareCertifiedControlStep(
             config_.boundary.policy!=BoundaryPolicy::None);
-        const JointEstimateSnapshot snapshot = estimator_.reconstructForAudit();
-        const std::uint64_t snapshot_version = estimator_.version();
+        const JointEstimateSnapshot snapshot = reconstructEstimateForAudit();
+        const std::uint64_t snapshot_version = estimatorVersion();
         if (snapshot_version != expected_estimator_version ||
             supervisor_.topologyVersion() != expected_topology_version ||
             supervisor_.mode() != SupervisorMode::Search ||
@@ -1324,7 +1364,8 @@ public:
             config_.dt_s, applied, yaw_batch,
             config_.speed_limit_mps > 0.0
                 ? std::optional<double>(config_.speed_limit_mps)
-                : std::nullopt,(config_.speed_preflight_demoted||config_.speed_rows_removed)?std::optional<double>(config_.speed_preflight_fuse_mps):std::nullopt);
+                : std::nullopt,(config_.speed_preflight_demoted||config_.speed_rows_removed)?std::optional<double>(config_.speed_preflight_fuse_mps):std::nullopt,
+            !config_.skip_legacy_swarm_ground_truth_grid);
         metrics.compute_profile.record(
             Task10p11ComputePhase::PlantPreflightZoh,
             std::chrono::duration<double>(
@@ -1340,7 +1381,7 @@ public:
 
         const auto estimator_started = std::chrono::steady_clock::now();
         for (NodeId owner : mobile_ids_) {
-            estimator_.propagateLocal(
+            propagateEstimatorLocal(
                 owner, request.controls.at(owner), config_.dt_s,
                 config_.estimator_acceleration_variance);
         }
@@ -1350,12 +1391,12 @@ public:
             std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - estimator_started).count(),
             true);
-        const JointEstimateSnapshot after = estimator_.reconstructForAudit();
+        const JointEstimateSnapshot after = reconstructEstimateForAudit();
         metrics.outside_observer_new_truth_cells = observeCoverageSnapshot(after);
         metrics.certified_control_count = request.controls.size();
         metrics.applied_controls = request.controls;
         metrics.applied_yaw_rates_radps = yaw_rates;
-        metrics.estimator_version_after = estimator_.version();
+        metrics.estimator_version_after = estimatorVersion();
         metrics.truth_coverage = coverage_.truthFraction();
         metrics.certified_coverage = coverage_.certifiedFraction();
         metrics.reason = "advanced";
@@ -1379,7 +1420,7 @@ public:
         GrandFinaleSwarmStep metrics;
         metrics.mode=supervisor_.mode();
         metrics.topology_version=supervisor_.topologyVersion();
-        metrics.estimator_version_before=estimator_.version();
+        metrics.estimator_version_before=estimatorVersion();
         if (!stage_zero_initialized_ || yaw_rates.size()!=mobile_ids_.size() ||
             !successor_full_pair_verified ||
             !std::isfinite(successor_minimum_full_row_residual_mps2) ||
@@ -1399,8 +1440,8 @@ public:
         }
         swarm_.prepareCertifiedControlStep(
             config_.boundary.policy!=BoundaryPolicy::None);
-        const auto snapshot=estimator_.reconstructForAudit();
-        const auto snapshot_version=estimator_.version();
+        const auto snapshot=reconstructEstimateForAudit();
+        const auto snapshot_version=estimatorVersion();
         if (snapshot_version!=expected_estimator_version ||
             supervisor_.topologyVersion()!=expected_topology_version ||
             supervisor_.mode()!=SupervisorMode::Search ||
@@ -1451,7 +1492,8 @@ public:
             config_.dt_s,applied,yaw_batch,
             config_.speed_limit_mps>0.0
                 ?std::optional<double>(config_.speed_limit_mps)
-                :std::nullopt,(config_.speed_preflight_demoted||config_.speed_rows_removed)?std::optional<double>(config_.speed_preflight_fuse_mps):std::nullopt);
+                :std::nullopt,(config_.speed_preflight_demoted||config_.speed_rows_removed)?std::optional<double>(config_.speed_preflight_fuse_mps):std::nullopt,
+            !config_.skip_legacy_swarm_ground_truth_grid);
         metrics.advanced=physical.advanced;
         metrics.updated_truth_cells=physical.updated_truth_cells;
         if (!physical.advanced) {
@@ -1459,15 +1501,15 @@ public:
             return metrics;
         }
         for (NodeId owner:mobile_ids_)
-            estimator_.propagateLocal(owner,controls.at(owner),config_.dt_s,
+            propagateEstimatorLocal(owner,controls.at(owner),config_.dt_s,
                 config_.estimator_acceleration_variance);
         applyDeterministicRangeBatch();
-        const auto after=estimator_.reconstructForAudit();
+        const auto after=reconstructEstimateForAudit();
         metrics.outside_observer_new_truth_cells=observeCoverageSnapshot(after);
         metrics.certified_control_count=controls.size();
         metrics.applied_controls=controls;
         metrics.applied_yaw_rates_radps=yaw_rates;
-        metrics.estimator_version_after=estimator_.version();
+        metrics.estimator_version_after=estimatorVersion();
         metrics.truth_coverage=coverage_.truthFraction();
         metrics.certified_coverage=coverage_.certifiedFraction();
         metrics.reason="development_full_pair_control_batch_applied";
@@ -1502,7 +1544,7 @@ public:
             certificate.reverse_valid);
         if (!supervisor_.beginMakeBeforeBreak(
                 certificate, supervisor_.topologyVersion(),
-                estimator_.version(), swarm_.robots.front()->runtime)) {
+                estimatorVersion(), swarm_.robots.front()->runtime)) {
             last_certification_reason_ =
                 "supervisor_begin_rejected:mode=" +
                 std::to_string(static_cast<int>(supervisor_.mode())) +
@@ -1513,7 +1555,7 @@ public:
                 ":cert_estimator=" +
                 std::to_string(certificate.estimator_version) +
                 ":current_estimator=" +
-                std::to_string(estimator_.version());
+                std::to_string(estimatorVersion());
             return false;
         }
         pending_proposal_ = TransitionProposal{
@@ -1526,10 +1568,10 @@ public:
 
     TransitionCertificate auditReplacement(
         const DirectedEdge& new_edge,const DirectedEdge& old_edge) {
-        const JointEstimateSnapshot snapshot=estimator_.reconstructForAudit();
+        const JointEstimateSnapshot snapshot=reconstructEstimateForAudit();
         const TransitionProposal proposal{
             supervisor_.topology(),new_edge,old_edge,
-            supervisor_.topologyVersion(),estimator_.version()};
+            supervisor_.topologyVersion(),estimatorVersion()};
         return TransitionCertifier{}.certify(
             proposal,certificationContext(snapshot,{new_edge}),
             !config_.minimal_runtime_gating);
@@ -1540,7 +1582,7 @@ public:
     // still re-certify each make and each post-union break with a fresh state.
     std::vector<TransitionCertificate> auditReplacementPlan(
         const std::vector<std::pair<DirectedEdge,DirectedEdge>>& replacements) {
-        const auto snapshot=estimator_.reconstructForAudit();
+        const auto snapshot=reconstructEstimateForAudit();
         std::vector<DirectedEdge> additions;
         for (const auto& pair:replacements) additions.push_back(pair.first);
         const auto context=certificationContext(snapshot,additions);
@@ -1624,8 +1666,8 @@ public:
         }
         TransitionProposal refreshed = *pending_proposal_;
         refreshed.expected_topology_version = supervisor_.topologyVersion();
-        refreshed.expected_estimator_version = estimator_.version();
-        const JointEstimateSnapshot snapshot = estimator_.reconstructForAudit();
+        refreshed.expected_estimator_version = estimatorVersion();
+        const JointEstimateSnapshot snapshot = reconstructEstimateForAudit();
         const TransitionCertificate certificate = TransitionCertifier{}.certify(
             refreshed, certificationContext(snapshot, {refreshed.new_edge}),
             !config_.minimal_runtime_gating);
@@ -1633,7 +1675,7 @@ public:
         if (defer_invalid_certificate&&!certificate.valid) return false;
         if (!supervisor_.finishMakeBeforeBreak(
                 certificate, supervisor_.topologyVersion(),
-                estimator_.version(), swarm_.robots.front()->runtime)) {
+                estimatorVersion(), swarm_.robots.front()->runtime)) {
             return false;
         }
         if (pending_is_retreat_) {
@@ -1664,17 +1706,17 @@ public:
         const TransitionCertificate& previous = transition_stack_.back();
         if (!previous.new_edge.has_value() || !previous.old_edge.has_value())
             return false;
-        const JointEstimateSnapshot snapshot = estimator_.reconstructForAudit();
+        const JointEstimateSnapshot snapshot = reconstructEstimateForAudit();
         TransitionProposal reverse{
             supervisor_.topology(), *previous.old_edge, *previous.new_edge,
-            supervisor_.topologyVersion(), estimator_.version()};
+            supervisor_.topologyVersion(), estimatorVersion()};
         const TransitionCertificate certificate = TransitionCertifier{}.certify(
             reverse, certificationContext(snapshot, {reverse.new_edge}),
             !config_.minimal_runtime_gating);
         if (!certificate.valid ||
             !supervisor_.beginMakeBeforeBreak(
                 certificate, supervisor_.topologyVersion(),
-                estimator_.version(), swarm_.robots.front()->runtime)) {
+                estimatorVersion(), swarm_.robots.front()->runtime)) {
             return false;
         }
         pending_proposal_ = reverse;
@@ -1691,7 +1733,10 @@ public:
     const HybridSupervisor& supervisor() const { return supervisor_; }
     InterimMasterDekf& estimator() { return estimator_; }
     const InterimMasterDekf& estimator() const { return estimator_; }
+    LocalSecondOrderSciEstimator& sciEstimator() { return sci_estimator_; }
+    const LocalSecondOrderSciEstimator& sciEstimator() const { return sci_estimator_; }
     const CertifiedCoverageTracker& coverage() const { return coverage_; }
+    void resetCoverageForNextPass() { coverage_.resetCoverageForNextPass(); }
 
     struct Task12ThrottleTelemetry {
         bool active=false;
@@ -1715,7 +1760,7 @@ public:
     }
     std::map<NodeId, Eigen::Vector2d> currentNominalControls() {
         return nominalControls(
-            supervisor_.mode(), estimator_.reconstructForAudit());
+            supervisor_.mode(), reconstructEstimateForAudit());
     }
     const std::string& lastCertificationReason() const {
         return last_certification_reason_;
@@ -1781,11 +1826,13 @@ public:
     GrandFinaleRuntimeSnapshot runtimeSnapshot() const {
         GrandFinaleRuntimeSnapshot snapshot;
         snapshot.runtime_s = swarm_.robots.front()->runtime;
-        snapshot.estimate = estimator_.reconstructForAudit();
-        snapshot.dekf = estimator_.internalAudit();
+        snapshot.estimate = reconstructEstimateForAudit();
+        snapshot.dekf = (config_.estimator_mode == EstimatorMode::InterimMasterDekf)
+            ? estimator_.internalAudit()
+            : DekfInternalAudit{};
         snapshot.topology = supervisor_.topology();
         snapshot.mode = supervisor_.mode();
-        snapshot.estimator_token = estimator_.version();
+        snapshot.estimator_token = estimatorVersion();
         snapshot.topology_token = supervisor_.topologyVersion();
         snapshot.timer_since_supervisor_transition_s = std::max(
             0.0, snapshot.runtime_s - supervisor_.lastTransitionS());
@@ -1815,11 +1862,11 @@ public:
     std::vector<CanonicalHardRow> currentSnapshotHardRows(
         const std::vector<DirectedEdge>& topology) const {
         return buildCanonicalHardRows(hardRowRequest(
-            estimator_.reconstructForAudit(), topology));
+            reconstructEstimateForAudit(), topology));
     }
     CanonicalHardRowRequest currentSnapshotHardRowRequest(
         const std::vector<DirectedEdge>& topology) const {
-        return hardRowRequest(estimator_.reconstructForAudit(),topology);
+        return hardRowRequest(reconstructEstimateForAudit(),topology);
     }
     CanonicalHardRowRequest snapshotHardRowRequest(
         const JointEstimateSnapshot& snapshot,
@@ -1827,7 +1874,7 @@ public:
         return hardRowRequest(snapshot,topology);
     }
     CurrentReferenceAudit currentReferenceAudit() {
-        const JointEstimateSnapshot snapshot = estimator_.reconstructForAudit();
+        const JointEstimateSnapshot snapshot = reconstructEstimateForAudit();
         const auto topology = supervisor_.topology();
         const TransitionCertificationContext context =
             certificationContext(snapshot, {});
@@ -1966,9 +2013,17 @@ public:
     }
 
 private:
-    std::size_t observeCoverageSnapshot(const JointEstimateSnapshot& snapshot) {
+    std::size_t observeCoverageSnapshot(
+        const JointEstimateSnapshot& snapshot,
+        std::vector<double>* out_per_uav_cert_wall_s = nullptr,
+        double* out_truth_wall_s = nullptr) {
         std::size_t outside_observer_new_truth_cells=0;
         const auto polygon=searchPolygon();
+        if (out_per_uav_cert_wall_s != nullptr) {
+            out_per_uav_cert_wall_s->clear();
+            out_per_uav_cert_wall_s->reserve(mobile_ids_.size());
+        }
+        double total_truth_wall_s = 0.0;
         for (std::size_t index=0; index<mobile_ids_.size(); ++index) {
             const Point truth = swarm_.robots.at(index)->model->xy();
             const bool outside=distanceOutsidePolygon(
@@ -1981,21 +2036,34 @@ private:
                     detail::positionScaleRadius(
                         snapshot,mobile_ids_[index],config_.uncertainty_sigma,
                         config_.uncertainty_scale_mode)));
+            double cert_wall_s = 0.0;
+            double truth_wall_s = 0.0;
             if (config_.coverage_footprint_kind ==
                 CoverageFootprintKind::ForwardSector) {
                 coverage_.observeSector(
                     truth,Point(estimate.x(),estimate.y()),coverage_error,
                     config_.coverage_inner_radius_m,config_.sensor_radius_m,
                     config_.coverage_half_angle_rad,
-                    swarm_.robots.at(index)->model->getStateVariable("yawRad"));
+                    swarm_.robots.at(index)->model->getStateVariable("yawRad"),
+                    out_per_uav_cert_wall_s != nullptr ? &cert_wall_s : nullptr,
+                    out_truth_wall_s != nullptr ? &truth_wall_s : nullptr);
             } else {
                 coverage_.observe(
                     truth,Point(estimate.x(),estimate.y()),coverage_error,
-                    config_.sensor_radius_m);
+                    config_.sensor_radius_m,
+                    out_per_uav_cert_wall_s != nullptr ? &cert_wall_s : nullptr,
+                    out_truth_wall_s != nullptr ? &truth_wall_s : nullptr);
             }
+            if (out_per_uav_cert_wall_s != nullptr) {
+                out_per_uav_cert_wall_s->push_back(cert_wall_s);
+            }
+            total_truth_wall_s += truth_wall_s;
             if (outside)
                 outside_observer_new_truth_cells+=static_cast<std::size_t>(
                     coverage_.truthCoveredCount()-before);
+        }
+        if (out_truth_wall_s != nullptr) {
+            *out_truth_wall_s = total_truth_wall_s;
         }
         return outside_observer_new_truth_cells;
     }
@@ -2212,7 +2280,7 @@ private:
         const std::vector<DirectedEdge>& additions) {
         TransitionCertificationContext context;
         context.topology_version = supervisor_.topologyVersion();
-        context.estimator_version = estimator_.version();
+        context.estimator_version = estimatorVersion();
         context.mobile_ids = mobile_ids_;
         for (const auto& [id, point] : fixed_positions_) {
             (void)point;
@@ -2398,6 +2466,78 @@ private:
         return result;
     }
 
+    void propagateEstimatorLocal(
+        NodeId owner,
+        const Eigen::Vector2d& accel,
+        double dt_s,
+        double accel_var) {
+        if (config_.estimator_mode == EstimatorMode::LocalSecondOrderSci) {
+            sci_estimator_.propagateLocal(owner, accel, dt_s, accel_var);
+        } else {
+            estimator_.propagateLocal(owner, accel, dt_s, accel_var);
+        }
+    }
+
+    JointEstimateSnapshot reconstructEstimateForAudit() const {
+        if (config_.estimator_mode == EstimatorMode::LocalSecondOrderSci) {
+            return sci_estimator_.reconstructForAudit();
+        }
+        return estimator_.reconstructForAudit();
+    }
+
+    std::uint64_t estimatorVersion() const {
+        if (config_.estimator_mode == EstimatorMode::LocalSecondOrderSci) {
+            return sci_estimator_.version();
+        }
+        return estimator_.version();
+    }
+
+    std::map<NodeId, std::size_t> computeTopologyDepths() const {
+        std::map<NodeId, std::size_t> depth;
+        for (const auto& [bid, pt] : fixed_positions_) {
+            (void)pt;
+            depth[bid] = 0;
+        }
+        std::map<NodeId, std::vector<NodeId>> children;
+        std::map<NodeId, std::vector<NodeId>> parents;
+        std::map<NodeId, int> indeg;
+        for (NodeId nid : mobile_ids_) {
+            indeg[nid] = 0;
+        }
+        for (const DirectedEdge& e : supervisor_.topology()) {
+            if (indeg.count(e.owner) == 0) continue;
+            parents[e.owner].push_back(e.reference);
+            if (fixed_positions_.count(e.reference) == 0 &&
+                indeg.count(e.reference) != 0) {
+                children[e.reference].push_back(e.owner);
+                ++indeg[e.owner];
+            }
+        }
+        std::deque<NodeId> q;
+        for (NodeId nid : mobile_ids_) {
+            if (indeg[nid] == 0) q.push_back(nid);
+        }
+        std::size_t max_depth = 0;
+        while (!q.empty()) {
+            const NodeId u = q.front();
+            q.pop_front();
+            std::size_t d = 1;
+            for (NodeId p : parents[u]) {
+                const auto it = depth.find(p);
+                if (it != depth.end()) d = std::max(d, it->second + 1);
+            }
+            depth[u] = d;
+            max_depth = std::max(max_depth, d);
+            for (NodeId ch : children[u]) {
+                if (--indeg[ch] == 0) q.push_back(ch);
+            }
+        }
+        for (NodeId nid : mobile_ids_) {
+            if (depth.count(nid) == 0) depth[nid] = max_depth + 1;
+        }
+        return depth;
+    }
+
     void applyDeterministicRangeBatch() {
         last_accepted_range_batch_audit_.clear();
         last_range_generation_audit_.clear();
@@ -2448,8 +2588,137 @@ private:
             }
         }
         last_scheduled_range_count_ = measurements.size();
-        for (const RangeMeasurement& measurement :
-             canonicalizeRangeBatch(std::move(measurements))) {
+        const auto canonical_batch = canonicalizeRangeBatch(std::move(measurements));
+
+        if (config_.estimator_mode == EstimatorMode::LocalSecondOrderSci) {
+            std::vector<RangeMeasurement> acquired_packets;
+            acquired_packets.reserve(canonical_batch.size());
+            for (const RangeMeasurement& measurement : canonical_batch) {
+                const auto field = range_noise_detail::sample(
+                    config_.range_random_seed, range_batch_count_,
+                    measurement.edge, config_.range_dropout_probability);
+                bool dropped = field.dropped;
+                if (config_.distance_range_availability.enabled) {
+                    const auto& model = config_.distance_range_availability;
+                    const double uniform = range_noise_detail::openUnit(
+                        range_noise_detail::keyedBits(
+                            model.link_seed, range_batch_count_,
+                            measurement.edge, 0x6a09e667f3bcc909ULL));
+                    const bool acquired = model.acquired(measurement.range_m, uniform);
+                    last_range_generation_audit_.push_back({
+                        range_batch_count_, measurement.edge, measurement.range_m,
+                        model.acquisitionProbability(measurement.range_m), uniform,
+                        acquired});
+                    dropped = !acquired;
+                } else if (config_.cbf2026_uwb_channel.enabled) {
+                    const auto& model = config_.cbf2026_uwb_channel;
+                    const double uniform = range_noise_detail::openUnit(
+                        range_noise_detail::keyedBits(
+                            model.link_seed, range_batch_count_,
+                            measurement.edge, 0x6a09e667f3bcc909ULL));
+                    const bool acquired = model.acquired(measurement.range_m, uniform);
+                    last_range_generation_audit_.push_back({
+                        range_batch_count_, measurement.edge, measurement.range_m,
+                        model.acquisitionProbability(measurement.range_m), uniform,
+                        acquired});
+                    dropped = !acquired;
+                }
+                if (dropped) continue;
+                RangeMeasurement accepted = measurement;
+                if (config_.cbf2026_uwb_channel.enabled) {
+                    const double true_sigma =
+                        config_.cbf2026_uwb_channel.rangingStdM(measurement.range_m);
+                    accepted.range_m +=
+                        true_sigma * field.standard_normal + config_.range_positive_bias_m;
+                    const double causal_range_m = std::max(0.0, accepted.range_m);
+                    const double causal_sigma =
+                        config_.cbf2026_uwb_channel.rangingStdM(causal_range_m);
+                    accepted.variance_m2 = causal_sigma * causal_sigma;
+                } else if (config_.range_noise_std_m > 0.0) {
+                    accepted.range_m +=
+                        config_.range_noise_std_m * field.standard_normal;
+                    accepted.variance_m2 = std::max(
+                        accepted.variance_m2,
+                        config_.range_noise_std_m * config_.range_noise_std_m);
+                }
+                acquired_packets.push_back(accepted);
+            }
+
+            std::set<std::pair<NodeId, NodeId>> allowed_directed;
+            if (config_.sci_use_active_dag_only) {
+                for (const DirectedEdge& e : supervisor_.topology()) {
+                    allowed_directed.insert({e.owner, e.reference});
+                }
+                for (const DirectedEdge& e : auxiliary_range_edges_) {
+                    if (e.owner != e.reference) {
+                        allowed_directed.insert({e.owner, e.reference});
+                    }
+                }
+            }
+
+            std::set<NodeId> mobile_set(mobile_ids_.begin(), mobile_ids_.end());
+            std::map<NodeId, std::vector<std::pair<NodeId, const RangeMeasurement*>>> incoming;
+            for (const RangeMeasurement& pkt : acquired_packets) {
+                const NodeId u = pkt.edge.first;
+                const NodeId v = pkt.edge.second;
+                const bool u_mob = mobile_set.count(u) != 0;
+                const bool v_mob = mobile_set.count(v) != 0;
+                if (u_mob && (!config_.sci_use_active_dag_only ||
+                              !v_mob || allowed_directed.count({u, v}) != 0)) {
+                    incoming[u].emplace_back(v, &pkt);
+                }
+                if (v_mob && (!config_.sci_use_active_dag_only ||
+                              !u_mob || allowed_directed.count({v, u}) != 0)) {
+                    incoming[v].emplace_back(u, &pkt);
+                }
+            }
+
+            const auto depths = computeTopologyDepths();
+            std::vector<NodeId> ordered_owners = mobile_ids_;
+            std::sort(ordered_owners.begin(), ordered_owners.end(),
+                      [&](NodeId a, NodeId b) {
+                          const std::size_t da = depths.at(a);
+                          const std::size_t db = depths.at(b);
+                          if (da != db) return da < db;
+                          return a < b;
+                      });
+
+            const double now_s = swarm_.robots.front()->runtime;
+            for (NodeId owner : ordered_owners) {
+                auto it = incoming.find(owner);
+                if (it == incoming.end()) continue;
+                auto& refs = it->second;
+                std::sort(refs.begin(), refs.end(),
+                          [&](const auto& lhs, const auto& rhs) {
+                              const bool l_fix = fixed_positions_.count(lhs.first) != 0;
+                              const bool r_fix = fixed_positions_.count(rhs.first) != 0;
+                              if (l_fix != r_fix) return l_fix;
+                              const std::size_t dl = depths.at(lhs.first);
+                              const std::size_t dr = depths.at(rhs.first);
+                              if (dl != dr) return dl < dr;
+                              return lhs.first < rhs.first;
+                          });
+                for (const auto& [ref, pkt_ptr] : refs) {
+                    const double gate_sigma =
+                        config_.normalized_range_innovation_gate_sigma;
+                    const auto upd = sci_estimator_.applyLocalRangeUpdate(
+                        owner, ref, pkt_ptr->range_m, pkt_ptr->variance_m2,
+                        gate_sigma, config_.sci_objective);
+                    if (!upd.passed_gate) continue;
+                    const std::string range_id = pkt_ptr->edge.id();
+                    range_last_observation_s_[range_id] = now_s;
+                    range_quality_[range_id] = 1.0;
+                    range_variance_m2_[range_id] = pkt_ptr->variance_m2;
+                    last_accepted_range_batch_audit_.push_back({
+                        *pkt_ptr, owner, upd.innovation,
+                        upd.bounded_innovation_variance});
+                }
+            }
+            ++range_batch_count_;
+            return;
+        }
+
+        for (const RangeMeasurement& measurement : canonical_batch) {
             const auto field=range_noise_detail::sample(
                 config_.range_random_seed,range_batch_count_,
                 measurement.edge,config_.range_dropout_probability);
@@ -2538,6 +2807,7 @@ private:
     std::map<NodeId,double> throttle_telemetry_v2_endpoint_s;
     std::map<NodeId,double> throttle_telemetry_v2_endpoint_signal;
     InterimMasterDekf estimator_;
+    LocalSecondOrderSciEstimator sci_estimator_;
     CertifiedCoverageTracker coverage_;
     HybridSupervisor supervisor_;
     CanonicalHocbfQpController controller_;

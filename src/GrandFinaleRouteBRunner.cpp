@@ -4,6 +4,10 @@
 #include "grand_finale/RouteBPlanner.hpp"
 #include "grand_finale/RouteBPolarEntry.hpp"
 #include "grand_finale/RouteBWave9Validations.hpp"
+#include "grand_finale/RouteBWave10Validations.hpp"
+#include "grand_finale/RouteBWave11Validations.hpp"
+#include "grand_finale/RouteBSpeedAndMergeTrial.hpp"
+#include "grand_finale/RouteBUnifiedAiPilot.hpp"
 #include "json.hpp"
 
 #include <algorithm>
@@ -74,11 +78,15 @@ json auditToJson(const gf::RouteBClosedLoopAuditSummary& a) {
     json per_pos_cov = json::object();
     json per_vel_cov = json::object();
     json per_peak_scale = json::object();
+    json per_mean_scale = json::object();
+    json per_peak_vel_scale = json::object();
     for (const auto& [id, v] : a.per_agent_position_rmse_m) per_pos_rmse[std::to_string(id)] = v;
     for (const auto& [id, v] : a.per_agent_velocity_rmse_mps) per_vel_rmse[std::to_string(id)] = v;
     for (const auto& [id, v] : a.per_agent_envelope_coverage) per_pos_cov[std::to_string(id)] = v;
     for (const auto& [id, v] : a.per_agent_velocity_envelope_coverage) per_vel_cov[std::to_string(id)] = v;
     for (const auto& [id, v] : a.per_agent_peak_position_scale_radius_m) per_peak_scale[std::to_string(id)] = v;
+    for (const auto& [id, v] : a.per_agent_mean_position_scale_radius_m) per_mean_scale[std::to_string(id)] = v;
+    for (const auto& [id, v] : a.per_agent_peak_velocity_scale_radius_mps) per_peak_vel_scale[std::to_string(id)] = v;
 
     return {
         {"observation_count", a.observation_count},
@@ -95,6 +103,8 @@ json auditToJson(const gf::RouteBClosedLoopAuditSummary& a) {
         {"velocity_rmse_mps", a.velocity_rmse_mps},
         {"peak_position_scale_radius_m", a.peak_position_scale_radius_m},
         {"mean_position_scale_radius_m", a.mean_position_scale_radius_m},
+        {"peak_velocity_scale_radius_mps", a.peak_velocity_scale_radius_mps},
+        {"mean_velocity_scale_radius_mps", a.mean_velocity_scale_radius_mps},
         {"peak_position_covariance_trace_m2", a.peak_position_covariance_trace_m2},
         {"overall_envelope_coverage", a.overall_envelope_coverage},
         {"overall_velocity_envelope_coverage", a.overall_velocity_envelope_coverage},
@@ -107,6 +117,8 @@ json auditToJson(const gf::RouteBClosedLoopAuditSummary& a) {
         {"per_agent_envelope_coverage", per_pos_cov},
         {"per_agent_velocity_envelope_coverage", per_vel_cov},
         {"per_agent_peak_position_scale_radius_m", per_peak_scale},
+        {"per_agent_mean_position_scale_radius_m", per_mean_scale},
+        {"per_agent_peak_velocity_scale_radius_mps", per_peak_vel_scale},
     };
 }
 
@@ -170,6 +182,38 @@ json reconfigResultToJson(const gf::RouteBPipelinedRunResult& r) {
     return out;
 }
 
+json timingPercentilesToJson(const gf::RouteBTimingPercentilesMs& p) {
+    return {
+        {"samples", p.samples},
+        {"mean_ms", p.mean_ms},
+        {"p95_ms", p.p95_ms},
+        {"p99_ms", p.p99_ms},
+        {"max_ms", p.max_ms},
+    };
+}
+
+json onboardTimingAndCommToJson(const gf::RouteBOnboardTimingAndCommSummary& s) {
+    return {
+        {"estimator_mode", s.estimator_mode},
+        {"onboard_estimator_accounting", s.onboard_estimator_accounting},
+        {"mobile_count", s.mobile_count},
+        {"ticks", s.ticks},
+        {"observe_sector_per_uav_ms", timingPercentilesToJson(s.observe_sector_per_uav_ms)},
+        {"guidance_yaw_per_uav_ms", timingPercentilesToJson(s.guidance_yaw_per_uav_ms)},
+        {"estimator_step_total_ms", timingPercentilesToJson(s.estimator_step_total_ms)},
+        {"estimator_per_uav_ms", timingPercentilesToJson(s.estimator_per_uav_ms)},
+        {"hocbf_piqp_per_uav_ms", timingPercentilesToJson(s.hocbf_piqp_per_uav_ms)},
+        {"hocbf_piqp_solve_only_per_uav_ms", timingPercentilesToJson(s.hocbf_piqp_solve_only_per_uav_ms)},
+        {"onboard_total_per_uav_ms", timingPercentilesToJson(s.onboard_total_per_uav_ms)},
+        {"sim_tick_wall_ms", timingPercentilesToJson(s.sim_tick_wall_ms)},
+        {"packets_per_tick", s.packets_per_tick},
+        {"packets_per_uav_per_tick", s.packets_per_uav_per_tick},
+        {"accepted_range_updates_per_tick", s.accepted_range_updates_per_tick},
+        {"bytes_per_s", s.bytes_per_s},
+        {"bytes_per_uav_per_s", s.bytes_per_uav_per_s},
+    };
+}
+
 json missionArmToJson(const gf::RouteBMissionArmResult& arm) {
     json curve = json::array();
     for (const auto& s : arm.coverage_curve) {
@@ -193,11 +237,19 @@ json missionArmToJson(const gf::RouteBMissionArmResult& arm) {
         {"t100_certified_s", arm.t100_certified_s.has_value() ? json(*arm.t100_certified_s) : json(nullptr)},
         {"final_truth_coverage", arm.final_truth_coverage},
         {"final_certified_coverage", arm.final_certified_coverage},
+        {"required_passes", arm.required_passes},
+        {"completed_passes", arm.completed_passes},
+        {"pass_completion_times_s", arm.pass_completion_times_s},
+        {"effective_certified_coverage", arm.effective_certified_coverage},
         {"false_certified_count", arm.false_certified_count},
         {"certified_subset_of_truth", arm.certified_subset_of_truth},
         {"static_parent_violations", arm.static_parent_violations},
         {"dag_violations", arm.dag_violations},
         {"total_mbb_swaps", arm.total_mbb_swaps},
+        {"estimator_wall_mean_ms", arm.estimator_wall_mean_ms},
+        {"estimator_wall_p99_ms", arm.estimator_wall_p99_ms},
+        {"estimator_wall_samples", arm.estimator_wall_samples},
+        {"onboard_timing_and_comm", onboardTimingAndCommToJson(arm.onboard_timing_and_comm)},
         {"audit", auditToJson(arm.audit)},
         {"coverage_curve", curve},
     };
@@ -1463,12 +1515,748 @@ json runWave9Validations() {
     return payload;
 }
 
+json runWave10Validations() {
+    json payload;
+    payload["provenance"] = provenanceHeader("route-b-wave10-reversible-perturbation", json(20261126));
+
+    json rev_arr = json::array();
+    for (const std::string& ch : std::vector<std::string>{"nominal", "degraded"}) {
+        const auto rev = gf::runReversibleConvexSearchComparison(ch);
+        rev_arr.push_back({
+            {"domain_name", rev.domain_name},
+            {"channel_group", rev.channel_group},
+            {"area_km2", rev.area_km2},
+            {"fixed_dual_final_cov", rev.fixed_dual.final_certified_coverage},
+            {"fixed_single_final_cov", rev.fixed_single.final_certified_coverage},
+            {"round_trip", {
+                {"reached_t95", rev.round_trip.reached_t95},
+                {"reached_t100", rev.round_trip.reached_t100},
+                {"t95_certified_s", rev.round_trip.t95_certified_s.has_value() ? json(*rev.round_trip.t95_certified_s) : json(nullptr)},
+                {"t100_certified_s", rev.round_trip.t100_certified_s.has_value() ? json(*rev.round_trip.t100_certified_s) : json(nullptr)},
+                {"forward_reconfig_s", rev.round_trip.forward_reconfig_s},
+                {"return_entry_s", rev.round_trip.return_entry_s},
+                {"return_reconfig_s", rev.round_trip.return_reconfig_s},
+                {"total_time_s", rev.round_trip.total_time_s},
+                {"return_completed", rev.round_trip.return_completed},
+                {"final_topology_matched", rev.round_trip.final_topology_matched},
+                {"final_certified_coverage", rev.round_trip.final_certified_coverage},
+                {"false_certified_count", rev.round_trip.false_certified_count},
+                {"collision_violations", rev.round_trip.collision_violations},
+                {"reference_violations", rev.round_trip.reference_violations},
+                {"axis_speed_violations", rev.round_trip.axis_speed_violations},
+                {"static_parent_violations", rev.round_trip.static_parent_violations},
+                {"dag_violations", rev.round_trip.dag_violations},
+                {"total_mbb_swaps", rev.round_trip.total_mbb_swaps},
+                {"position_rmse_m", rev.round_trip.position_rmse_m},
+                {"overall_envelope_coverage", rev.round_trip.overall_envelope_coverage},
+                {"worst_agent_envelope_coverage", rev.round_trip.worst_agent_envelope_coverage},
+            }},
+        });
+    }
+    payload["reversible_round_trip_search"] = std::move(rev_arr);
+
+    const auto batch = gf::runMarinePerturbationMonteCarlo(8);
+    json runs = json::array();
+    for (const auto& r : batch.runs) {
+        runs.push_back({
+            {"seed", r.seed},
+            {"completed", r.completed},
+            {"makespan_s", r.makespan_s},
+            {"rmse_m", r.rmse_m},
+            {"overall_cenv", r.overall_cenv},
+            {"worst_cenv", r.worst_cenv},
+            {"violations", r.violations},
+        });
+    }
+    payload["marine_perturbation_mc8"] = {
+        {"trials", batch.runs.size()},
+        {"safe_pass_count", batch.safe_pass_count},
+        {"makespan_mean_s", batch.makespan_mean_s},
+        {"makespan_std_s", batch.makespan_std_s},
+        {"rmse_mean_m", batch.rmse_mean_m},
+        {"rmse_std_m", batch.rmse_std_m},
+        {"cenv_mean", batch.cenv_mean},
+        {"cenv_std", batch.cenv_std},
+        {"worst_cenv_min", batch.worst_cenv_min},
+        {"runs", std::move(runs)},
+    };
+    return payload;
+}
+
+json runWave11Validations() {
+    json payload;
+    payload["provenance"] = provenanceHeader("route-b-wave11-berth-2d-perturbed-search", json(20261126));
+
+    const auto b_nu = gf::computeTwoSidedBerthBounds({0.0, 320.0, 720.0, 1080.0}, 0.40);
+    const auto b_ref = gf::computeTwoSidedBerthBounds({0.0, 400.0, 800.0}, 0.80);
+    payload["two_sided_berth_check"] = {
+        {"nonuniform_iota040", {
+            {"feasible", b_nu.feasible},
+            {"h_b_min_m", b_nu.h_b_min_m},
+            {"h_b_max_m", b_nu.h_b_max_m},
+            {"h_b_100m_ok", gf::checkTwoSidedBerthCondition({0.0, 320.0, 720.0, 1080.0}, 100.0, 0.40)},
+        }},
+        {"counterexample_iota080", {
+            {"feasible", b_ref.feasible},
+            {"h_b_164m_ok", gf::checkTwoSidedBerthCondition({0.0, 400.0, 800.0}, 164.0, 0.80)},
+            {"endpoint_eig_164m", 1.0 - 164.0 / std::hypot(400.0, 164.0)},
+        }},
+    };
+
+    json planar = json::array();
+    for (const auto& d : gf::evaluateAllPlanarTwoRegimeDomains()) {
+        planar.push_back({
+            {"domain_name", d.domain_name},
+            {"area_km2", d.area_km2},
+            {"src_reachable_fraction", d.src_reachable_fraction},
+            {"dst_reachable_fraction", d.dst_reachable_fraction},
+            {"union_reachable_fraction", d.union_reachable_fraction},
+            {"should_switch", d.should_switch},
+            {"a_crit_km2", d.a_crit_km2},
+            {"remaining_area_km2", d.remaining_area_km2},
+        });
+    }
+    payload["planar_2d_two_regime_selector"] = std::move(planar);
+
+    const auto nu_nom = gf::runNonuniformPentagonNominalMission();
+    payload["nonuniform_pentagon_nominal"] = {
+        {"stay_reached_t100", nu_nom.stay_reached_t100},
+        {"switch_reached_t100", nu_nom.switch_reached_t100},
+        {"stay_final_cov", nu_nom.stay_final_cov},
+        {"stay_t95_s", nu_nom.stay_t95_s.has_value() ? json(*nu_nom.stay_t95_s) : json(nullptr)},
+        {"switch_t95_s", nu_nom.switch_t95_s.has_value() ? json(*nu_nom.switch_t95_s) : json(nullptr)},
+        {"switch_t100_s", nu_nom.switch_t100_s.has_value() ? json(*nu_nom.switch_t100_s) : json(nullptr)},
+        {"reconfig_s", nu_nom.reconfig_s},
+        {"false_certified_count", nu_nom.false_certified_count},
+        {"collision_violations", nu_nom.collision_violations},
+        {"reference_violations", nu_nom.reference_violations},
+        {"overall_envelope_coverage", nu_nom.overall_envelope_coverage},
+        {"worst_agent_envelope_coverage", nu_nom.worst_agent_envelope_coverage},
+    };
+
+    const auto pert = gf::runPerturbedReversibleSearchValidation();
+    payload["perturbed_reversible_search"] = {
+        {"reached_t95", pert.reached_t95},
+        {"reached_t100", pert.reached_t100},
+        {"t95_certified_s", pert.t95_certified_s.has_value() ? json(*pert.t95_certified_s) : json(nullptr)},
+        {"t100_certified_s", pert.t100_certified_s.has_value() ? json(*pert.t100_certified_s) : json(nullptr)},
+        {"forward_reconfig_s", pert.forward_reconfig_s},
+        {"return_entry_s", pert.return_entry_s},
+        {"return_reconfig_s", pert.return_reconfig_s},
+        {"total_time_s", pert.total_time_s},
+        {"return_completed", pert.return_completed},
+        {"final_topology_matched", pert.final_topology_matched},
+        {"final_certified_coverage", pert.final_certified_coverage},
+        {"false_certified_count", pert.false_certified_count},
+        {"collision_violations", pert.collision_violations},
+        {"reference_violations", pert.reference_violations},
+        {"axis_speed_violations", pert.axis_speed_violations},
+        {"static_parent_violations", pert.static_parent_violations},
+        {"dag_violations", pert.dag_violations},
+        {"total_mbb_swaps", pert.total_mbb_swaps},
+        {"position_rmse_m", pert.position_rmse_m},
+        {"overall_envelope_coverage", pert.overall_envelope_coverage},
+        {"worst_agent_envelope_coverage", pert.worst_agent_envelope_coverage},
+    };
+    return payload;
+}
+
+json runPendingComparisons20261126() {
+    json payload;
+    payload["provenance"] = provenanceHeader("route-b-pending-backfill-20261126", json(20261123));
+
+    // 1. N=6 Converging <-> Dual serial comparisons (4 runs)
+    json cd_serial = json::array();
+    for (const auto& grp : gf::runConvergingDualSerialComparisons()) {
+        std::cout << "[Pending N=6 Serial " << grp.channel_group << "] "
+                  << "p6_to_dl3=" << grp.p6_to_dl3_serial.makespan_s
+                  << "s (ok=" << grp.p6_to_dl3_serial.completed << "), "
+                  << "dl3_to_p6=" << grp.dl3_to_p6_serial.makespan_s
+                  << "s (ok=" << grp.dl3_to_p6_serial.completed << ")" << std::endl;
+        cd_serial.push_back({
+            {"channel_group", grp.channel_group},
+            {"uwb_d_r_m", grp.uwb_d_r_m},
+            {"uwb_sigma0_m", grp.uwb_sigma0_m},
+            {"max_sim_time_s", grp.max_sim_time_s},
+            {"p6_to_dl3_serial", reconfigResultToJson(grp.p6_to_dl3_serial)},
+            {"dl3_to_p6_serial", reconfigResultToJson(grp.dl3_to_p6_serial)},
+        });
+    }
+    payload["converging_dual_serial"] = std::move(cd_serial);
+
+    // 2. Reversible pentagon perturbed fixed-formation controls (2 runs)
+    const auto pf = gf::runPerturbedReversibleFixedControls();
+    std::cout << "[Pending Perturbed Fixed] dual_cov=" << pf.fixed_dual.final_certified_coverage
+              << " single_cov=" << pf.fixed_single.final_certified_coverage << std::endl;
+    const auto dom_pf = gf::buildReversiblePentagonDomainSpec();
+    json beacon_offsets = json::object();
+    for (std::size_t idx = 0; idx < dom_pf.initial_tri.beacon_ids.size(); ++idx) {
+        const gf::NodeId bid = dom_pf.initial_tri.beacon_ids[idx];
+        const double sx = (idx % 2 == 0) ? 0.08 : -0.08;
+        const double sy = (idx < 2) ? 0.06 : -0.06;
+        beacon_offsets[std::to_string(bid)] = json::array({sx, sy});
+    }
+    payload["perturbed_reversible_fixed_controls"] = {
+        {"domain_name", pf.domain_name},
+        {"channel_group", pf.channel_group},
+        {"area_km2", pf.area_km2},
+        {"max_mission_s", 350.0},
+        {"perturbations", {
+            {"plant_wind_disturbance_mps2", json::array({0.10, 0.06})},
+            {"range_positive_bias_m", 0.20},
+            {"beacon_truth_offsets_m", beacon_offsets},
+            {"range_measurement_scope", "AllWithinCutoff"},
+        }},
+        {"fixed_dual", missionArmToJson(pf.fixed_dual)},
+        {"fixed_single", missionArmToJson(pf.fixed_single)},
+    };
+
+    // 3. N=20 M=5 Direct 2x10 -> 2x10 serial under degraded UWB (1 run, cutoff=3800 s)
+    const std::vector<double> b20 = {0.0, 400.0, 800.0, 1200.0, 1600.0};
+    const auto src20 = gf::buildStaggeredTriangulation(
+        b20, {{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, {}, {}, {11, 12, 13, 14, 15, 16, 17, 18, 19, 20}},
+        380.0, 90.0, 100.0, 140.0);
+    const auto dst20 = gf::buildStaggeredTriangulation(
+        b20, {{}, {10, 9, 8, 7, 6, 5, 4, 3, 2, 1}, {20, 19, 18, 17, 16, 15, 14, 13, 12, 11}, {}},
+        380.0, 90.0, 100.0, 140.0);
+    const auto [moves20, matched_dst20] = gf::planDirectMatchedTransfer(src20, dst20);
+    gf::RouteBPipelinedConfig scfg20;
+    scfg20.serial_mode = true;
+    scfg20.v_cruise_mps = 15.0;
+    scfg20.accel_mps2 = 2.0;
+    scfg20.d_pipe_m = 60.0;
+    scfg20.d_clear_m = 32.0;
+    scfg20.t_settle_s = 1.0;
+    scfg20.max_sim_time_s = 3800.0;
+    scfg20.uwb_d_r_m = 600.0;
+    scfg20.uwb_sigma0_m = 1.0;
+    scfg20.uwb_d_max_m = 1200.0;
+    const auto ser20 = gf::runClosedLoopReconfiguration(src20, matched_dst20, moves20, scfg20);
+    std::cout << "[Pending Multiscale N=20 M=5 degraded serial] ok=" << ser20.completed
+              << " reason=" << ser20.reason
+              << " makespan=" << ser20.makespan_s
+              << "s wall=" << ser20.wall_clock_s << "s" << std::endl;
+    payload["multiscale_n20_degraded_serial"] = {
+        {"scale_N", 20},
+        {"beacons_M", 5},
+        {"channel_group", "degraded"},
+        {"uwb_d_r_m", 600.0},
+        {"uwb_sigma0_m", 1.0},
+        {"cutoff_s", 3800.0},
+        {"serial", reconfigResultToJson(ser20)},
+    };
+    return payload;
+}
+
+json stageSpeedToJson(const gf::RouteBStageSpeedSummary& s) {
+    return {
+        {"samples", s.samples},
+        {"actual_speed_mean_mps", s.actual_speed_mean_mps},
+        {"actual_speed_p50_mps", s.actual_speed_p50_mps},
+        {"actual_speed_p95_mps", s.actual_speed_p95_mps},
+        {"actual_speed_max_mps", s.actual_speed_max_mps},
+        {"axis_speed_p95_mps", s.axis_speed_p95_mps},
+        {"axis_speed_max_mps", s.axis_speed_max_mps},
+        {"desired_speed_mean_mps", s.desired_speed_mean_mps},
+        {"desired_speed_p50_mps", s.desired_speed_p50_mps},
+        {"desired_speed_p95_mps", s.desired_speed_p95_mps},
+        {"desired_speed_max_mps", s.desired_speed_max_mps},
+        {"desired_clipped_count", s.desired_clipped_count},
+        {"axis_limit_near_24p5_count", s.axis_limit_near_24p5_count},
+        {"axis_limit_near_24p9_count", s.axis_limit_near_24p9_count},
+        {"axis_limit_exceed_25p0_count", s.axis_limit_exceed_25p0_count},
+    };
+}
+
+json missionSpeedStatsToJson(const gf::RouteBMissionSpeedStats& st) {
+    return {
+        {"prefix", stageSpeedToJson(st.prefix)},
+        {"entry", stageSpeedToJson(st.entry)},
+        {"reconfig", stageSpeedToJson(st.reconfig)},
+        {"search", stageSpeedToJson(st.search)},
+    };
+}
+
+json runDirectMerge6Uav20261127() {
+    const auto r = gf::runSixUavDirectMergeFlightTiming();
+
+    json beacons_json = json::object();
+    for (const auto& [bid, p] : r.beacons) {
+        beacons_json[std::to_string(bid)] = json::array({p.x(), p.y()});
+    }
+    json src_slots = json::object();
+    for (const auto& [id, p] : r.source_positions) {
+        const auto ps = r.source_parents.at(id);
+        src_slots[std::to_string(id)] = {
+            {"pos_m", json::array({p.x(), p.y()})},
+            {"parents", json::array({ps.first, ps.second})},
+        };
+    }
+    json dst_slots = json::object();
+    for (const auto& [id, p] : r.target_positions) {
+        const auto ps = r.target_parents.at(id);
+        dst_slots[std::to_string(id)] = {
+            {"pos_m", json::array({p.x(), p.y()})},
+            {"parents", json::array({ps.first, ps.second})},
+        };
+    }
+    json stat_disp = json::object();
+    for (const auto& [id, d] : r.stationary_max_displacement_m) {
+        stat_disp[std::to_string(id)] = d;
+    }
+    json final_err = json::object();
+    for (const auto& [id, e] : r.final_slot_errors_m) {
+        final_err[std::to_string(id)] = e;
+    }
+    json gantt_json = json::array();
+    for (const auto& g : r.gantt) {
+        gantt_json.push_back({
+            {"node", g.node},
+            {"start_s", g.start_s},
+            {"finish_s", g.finish_s},
+            {"duration_s", g.finish_s - g.start_s},
+        });
+    }
+    json events_json = json::array();
+    for (const auto& ev : r.events) {
+        events_json.push_back({
+            {"time_s", ev.time_s},
+            {"node", ev.node},
+            {"kind", ev.kind},
+            {"ref_id", ev.ref_id},
+            {"truth_pos_m", json::array({ev.truth_pos.x(), ev.truth_pos.y()})},
+            {"truth_speed_mps", ev.truth_speed_mps},
+        });
+    }
+    json waits_json = json::object();
+    for (const auto& [id, ivs] : r.wait_intervals) {
+        json arr = json::array();
+        for (const auto& iv : ivs) {
+            arr.push_back({
+                {"start_s", iv.start_s},
+                {"end_s", iv.end_s},
+                {"duration_s", iv.duration_s},
+                {"start_pos_m", json::array({iv.start_pos.x(), iv.start_pos.y()})},
+                {"end_pos_m", json::array({iv.end_pos.x(), iv.end_pos.y()})},
+            });
+        }
+        waits_json[std::to_string(id)] = std::move(arr);
+    }
+    json ticks_json = json::array();
+    for (const auto& ts : r.tick_samples) {
+        json pos = json::object();
+        json vel = json::object();
+        json parents = json::object();
+        for (const auto& [id, p] : ts.truth_positions) {
+            pos[std::to_string(id)] = json::array({p.x(), p.y()});
+        }
+        for (const auto& [id, v] : ts.truth_velocities) {
+            vel[std::to_string(id)] = json::array({v.x(), v.y()});
+        }
+        for (const auto& [id, ps] : ts.active_parents) {
+            parents[std::to_string(id)] = ps;
+        }
+        ticks_json.push_back({
+            {"time_s", ts.time_s},
+            {"positions_m", std::move(pos)},
+            {"velocities_mps", std::move(vel)},
+            {"active_parents", std::move(parents)},
+        });
+    }
+
+    return {
+        {"provenance", provenanceHeader("route-b-direct-merge-6uav-20261127", json(20261123))},
+        {"config", {
+            {"v_cruise_mps", 14.0},
+            {"accel_mps2", 2.0},
+            {"d_pipe_m", 60.0},
+            {"d_clear_m", 32.0},
+            {"t_settle_s", 1.0},
+            {"uwb_d_r_m", 850.0},
+            {"uwb_sigma0_m", 0.5},
+            {"uwb_d_max_m", 1200.0},
+            {"link_seed", 20261123},
+            {"range_measurement_scope", "ActiveTopologyAndAuxiliary"},
+            {"max_sim_time_s", 1200.0},
+        }},
+        {"completed", r.completed},
+        {"reason", r.reason},
+        {"makespan_s", r.makespan_s},
+        {"wall_clock_s", r.wall_clock_s},
+        {"ticks", r.ticks},
+        {"final_topology_matched", r.final_topology_matched},
+        {"final_position_error_m", r.final_position_error_m},
+        {"static_parent_violations", r.static_parent_violations},
+        {"dag_violations", r.dag_violations},
+        {"max_concurrent_moving", r.max_concurrent_moving},
+        {"total_mbb_swaps", r.total_mbb_swaps},
+        {"mbb_retries", r.mbb_retries},
+        {"min_inter_moving_distance_m", r.min_inter_moving_distance_m},
+        {"beacons_m", beacons_json},
+        {"source_slots", src_slots},
+        {"target_slots", dst_slots},
+        {"common_stationary_ids", r.common_stationary_ids},
+        {"moving_ids", r.moving_ids},
+        {"stationary_max_displacement_m", stat_disp},
+        {"final_slot_errors_m", final_err},
+        {"gantt", gantt_json},
+        {"wait_intervals", waits_json},
+        {"events", events_json},
+        {"tick_samples", ticks_json},
+        {"audit", auditToJson(r.audit)},
+    };
+}
+
+json runCoastalSpeedArm20261127(const std::string& arm_spec) {
+    std::vector<std::string> parts;
+    std::stringstream ss(arm_spec);
+    std::string tok;
+    while (std::getline(ss, tok, '_')) {
+        parts.push_back(tok);
+    }
+    if (parts.size() != 5) {
+        throw std::invalid_argument(
+            "expected --arm <small|large>_<nominal|degraded>_<cap5|uncapped>_<v23p5|v25>_<stay|switch>, got: " +
+            arm_spec);
+    }
+    const std::string& belt = parts[0];
+    const std::string& ch_name = parts[1];
+    const std::string& search_mode = parts[2];
+    const std::string& reconf_mode = parts[3];
+    const std::string& which_arm = parts[4];
+
+    const double d_r = (ch_name == "degraded") ? 600.0 : (ch_name == "nominal" ? 850.0 : throw std::invalid_argument("bad channel: " + ch_name));
+    const double sig0 = (ch_name == "degraded") ? 1.0 : 0.5;
+    const bool uncapped = (search_mode == "uncapped") ? true : (search_mode == "cap5" ? false : throw std::invalid_argument("bad search mode: " + search_mode));
+    const double v_cruise = (reconf_mode == "v25") ? 25.0 : (reconf_mode == "v23p5" ? 23.5 : throw std::invalid_argument("bad reconf mode: " + reconf_mode));
+    const bool is_stay = (which_arm == "stay") ? true : (which_arm == "switch" ? false : throw std::invalid_argument("bad arm: " + which_arm));
+
+    gf::RouteBConvexDomainSpec dom;
+    gf::RouteBMissionConfig mcfg;
+    if (belt == "small") {
+        dom = gf::buildSubcriticalCoastalRegime2Spec();
+        mcfg.domain_name = dom.name;
+        mcfg.custom_domain = dom;
+        mcfg.cell_size_m = 10.0;
+        mcfg.sensor_radius_m = 400.0;
+        mcfg.dynamic_chain_sweep = true;
+        mcfg.patrol_radius_m = 1800.0;
+        mcfg.accel_mps2 = 3.5;
+        mcfg.d_pipe_m = 45.0;
+        mcfg.t_settle_s = 0.2;
+        mcfg.t_fork_s = 10.0;
+        mcfg.max_mission_s = 2200.0;
+        mcfg.uwb_d_r_m = d_r;
+        mcfg.uwb_sigma0_m = sig0;
+        mcfg.uwb_d_max_m = 1200.0;
+        mcfg.link_seed = 20261123;
+        mcfg.curve_sample_interval_s = 10.0;
+    } else if (belt == "large") {
+        std::vector<double> b_xs;
+        json verts;
+        buildTdd7Setup(d_r, sig0, dom, b_xs, verts, mcfg);
+        mcfg.record_trajectory_samples = false;
+    } else {
+        throw std::invalid_argument("bad belt: " + belt);
+    }
+
+    mcfg.search_speed_cap_mps = uncapped ? 0.0 : 5.0;
+    mcfg.search_velocity_law_uncapped = uncapped;
+    mcfg.v_cruise_mps = v_cruise;
+    mcfg.skip_stay_arm = !is_stay;
+    mcfg.skip_switch_arm = is_stay;
+
+    json payload = {
+        {"provenance", provenanceHeader("route-b-coastal-speed-contrast-20261127", json(20261123))},
+        {"arm_spec", arm_spec},
+        {"belt", belt},
+        {"domain_name", dom.name},
+        {"channel_group", ch_name},
+        {"uwb_d_r_m", d_r},
+        {"uwb_sigma0_m", sig0},
+        {"search_mode", search_mode},
+        {"search_speed_cap_mps", mcfg.search_speed_cap_mps},
+        {"search_velocity_law_uncapped", mcfg.search_velocity_law_uncapped},
+        {"reconf_mode", reconf_mode},
+        {"v_cruise_mps", mcfg.v_cruise_mps},
+        {"entry_axis_speed_budget_mps", mcfg.v_cruise_mps},
+        {"accel_mps2", mcfg.accel_mps2},
+        {"d_pipe_m", mcfg.d_pipe_m},
+        {"t_settle_s", mcfg.t_settle_s},
+        {"t_fork_s", mcfg.t_fork_s},
+        {"max_mission_s", mcfg.max_mission_s},
+        {"which_arm", which_arm},
+        {"threw_exception", false},
+        {"exception_what", ""},
+    };
+
+    try {
+        const auto res = gf::runTwoRegimeMissionComparison(mcfg);
+        const auto& arm_res = is_stay ? res.stay : res.switch_arm;
+        payload["valid_cells"] = res.valid_cells;
+        payload["area_m2"] = res.area_m2;
+        payload["fork_time_s"] = res.fork_time_s;
+        payload["checkpoint_byte_identical"] = res.checkpoint_byte_identical;
+        payload["fork_truth_coverage"] = res.fork_truth_coverage;
+        payload["fork_certified_coverage"] = res.fork_certified_coverage;
+        payload["arm_result"] = missionArmToJson(arm_res);
+        payload["reconfig_start_certified_coverage"] = arm_res.reconfig_start_certified_coverage;
+        payload["reconfig_end_certified_coverage"] = arm_res.reconfig_end_certified_coverage;
+        payload["speed_stats"] = missionSpeedStatsToJson(arm_res.speed_stats);
+        std::cout << "[CoastalSpeed " << arm_spec << "] ok=" << arm_res.reconfig_completed
+                  << " reason=" << arm_res.status_reason
+                  << " T95=" << arm_res.t95_certified_s.value_or(-1.0)
+                  << " T100=" << arm_res.t100_certified_s.value_or(-1.0)
+                  << " cov=" << arm_res.final_certified_coverage
+                  << " reconf_s=" << arm_res.reconfig_complete_s
+                  << " wall=" << arm_res.wall_clock_s << "s" << std::endl;
+    } catch (const std::exception& e) {
+        payload["threw_exception"] = true;
+        payload["exception_what"] = e.what();
+        std::cout << "[CoastalSpeed " << arm_spec << "] EXCEPTION: " << e.what() << std::endl;
+    }
+    return payload;
+}
+
+json runUnifiedAiPilot20261127(
+    const std::string& scenario_name,
+    const std::string& channel_group,
+    const std::string& draw_dir = "",
+    double draw_dt_s = 0.5,
+    const std::string& estimator_spec = "dekf",
+    bool skip_stay_arm = false,
+    std::size_t required_passes = 0) {
+    gf::UnifiedPilotMissionConfig mcfg;
+    mcfg.scenario_name = scenario_name;
+    mcfg.channel_group = channel_group;
+    mcfg.draw_output_dir = draw_dir;
+    mcfg.draw_sample_interval_s = draw_dt_s;
+    mcfg.skip_stay_arm = skip_stay_arm;
+    mcfg.required_passes = required_passes;
+    if (estimator_spec == "sci_all") {
+        mcfg.estimator_mode = gf::EstimatorMode::LocalSecondOrderSci;
+        mcfg.sci_use_active_dag_only = false;
+        mcfg.sci_objective = gf::SciObjective::PositionTrace2D;
+    } else if (estimator_spec == "sci_dag") {
+        mcfg.estimator_mode = gf::EstimatorMode::LocalSecondOrderSci;
+        mcfg.sci_use_active_dag_only = true;
+        mcfg.sci_objective = gf::SciObjective::PositionTrace2D;
+    } else if (estimator_spec == "sci_det4d_all") {
+        mcfg.estimator_mode = gf::EstimatorMode::LocalSecondOrderSci;
+        mcfg.sci_use_active_dag_only = false;
+        mcfg.sci_objective = gf::SciObjective::Determinant4D;
+    } else if (estimator_spec == "sci_det4d_dag") {
+        mcfg.estimator_mode = gf::EstimatorMode::LocalSecondOrderSci;
+        mcfg.sci_use_active_dag_only = true;
+        mcfg.sci_objective = gf::SciObjective::Determinant4D;
+    } else if (estimator_spec == "dekf") {
+        mcfg.estimator_mode = gf::EstimatorMode::InterimMasterDekf;
+        mcfg.sci_use_active_dag_only = false;
+    } else {
+        throw std::invalid_argument("unknown --estimator value: " + estimator_spec);
+    }
+    json payload = {
+        {"provenance", provenanceHeader("route-b-unified-ai-t0-20261127", json(20261123))},
+        {"scenario_name", scenario_name},
+        {"channel_group", channel_group},
+        {"estimator_spec", estimator_spec},
+        {"unified_config", {
+            {"v_axis_mps", mcfg.v_axis_mps},
+            {"d_pipe_m", mcfg.d_pipe_m},
+            {"accel_mps2", mcfg.accel_mps2},
+            {"t_settle_s", mcfg.t_settle_s},
+            {"d_clear_m", mcfg.d_clear_m},
+            {"kp", mcfg.kp},
+            {"kd", mcfg.kd},
+            {"collision_lambda1", mcfg.collision_lambda1},
+            {"collision_lambda2", mcfg.collision_lambda2},
+            {"direct_corridor_port", mcfg.direct_corridor_port},
+            {"fly_through_waypoints", mcfg.fly_through_waypoints},
+            {"relaxed_same_dir_funnel", mcfg.relaxed_same_dir_funnel},
+            {"d_plan_m", mcfg.d_plan_m},
+            {"focus_distance_m", mcfg.focus_distance_m},
+            {"sensor_radius_m", mcfg.sensor_radius_m},
+            {"delta_res_m", mcfg.delta_res_m},
+            {"y_min_m", mcfg.y_min_m},
+            {"d_sep_min_m", mcfg.d_sep_min_m},
+            {"link_seed", mcfg.link_seed},
+            {"estimator_mode", estimator_spec},
+            {"sci_use_active_dag_only", mcfg.sci_use_active_dag_only},
+            {"skip_stay_arm", mcfg.skip_stay_arm},
+            {"skip_legacy_swarm_ground_truth_grid", mcfg.skip_legacy_swarm_ground_truth_grid},
+            {"required_passes_override", mcfg.required_passes},
+            {"search_stall_timeout_s", mcfg.search_stall_timeout_s},
+            {"reconfig_stall_timeout_s", mcfg.reconfig_stall_timeout_s},
+        }},
+        {"threw_exception", false},
+        {"exception_what", ""},
+    };
+    try {
+        const auto res = gf::runUnifiedAiPilotMission(mcfg);
+        payload["trigger_mode"] = res.trigger_mode;
+        payload["valid_cells"] = res.valid_cells;
+        payload["area_m2"] = res.area_m2;
+        payload["required_passes"] = res.required_passes;
+        payload["src_ai_reachable_frac"] = res.src_ai_reachable_frac;
+        payload["dst_ai_reachable_frac"] = res.dst_ai_reachable_frac;
+        payload["union_ai_reachable_frac"] = res.union_ai_reachable_frac;
+        payload["fork_time_s"] = res.fork_time_s;
+        payload["checkpoint_byte_identical"] = res.checkpoint_byte_identical;
+        payload["fork_truth_coverage"] = res.fork_truth_coverage;
+        payload["fork_certified_coverage"] = res.fork_certified_coverage;
+        payload["r0_causal_m2ps"] = res.r0_causal_m2ps;
+        payload["r0_post_stay_m2ps"] = res.r0_post_stay_m2ps;
+        payload["r1_post_switch_m2ps"] = res.r1_post_switch_m2ps;
+        payload["entry_duration_s"] = res.entry_duration_s;
+        payload["reconfig_duration_s"] = res.reconfig_duration_s;
+        payload["total_transit_duration_s"] = res.total_transit_duration_s;
+        payload["a_trans_m2"] = res.a_trans_m2;
+        payload["a_rem_fork_m2"] = res.a_rem_fork_m2;
+        payload["a_crit_causal_m2"] = res.a_crit_causal_m2.has_value() ? json(*res.a_crit_causal_m2) : json(nullptr);
+        payload["a_crit_offline_m2"] = res.a_crit_offline_m2.has_value() ? json(*res.a_crit_offline_m2) : json(nullptr);
+        payload["decision_should_switch_causal"] = res.decision_should_switch_causal;
+
+        json stay_j = missionArmToJson(res.stay);
+        stay_j["speed_stats"] = missionSpeedStatsToJson(res.stay.speed_stats);
+        json sw_j = missionArmToJson(res.switch_arm);
+        sw_j["reconfig_start_certified_coverage"] = res.switch_arm.reconfig_start_certified_coverage;
+        sw_j["reconfig_end_certified_coverage"] = res.switch_arm.reconfig_end_certified_coverage;
+        sw_j["speed_stats"] = missionSpeedStatsToJson(res.switch_arm.speed_stats);
+        payload["stay"] = std::move(stay_j);
+        payload["switch"] = std::move(sw_j);
+
+        std::cout << "[UnifiedAiPilot " << scenario_name << " " << channel_group << " " << estimator_spec << "]"
+                  << " area=" << (res.area_m2 / 1.0e6) << "km2"
+                  << " fork=" << res.fork_time_s << "s"
+                  << " transit=" << res.total_transit_duration_s << "s"
+                  << " stay_T100=" << res.stay.t100_certified_s.value_or(-1.0)
+                  << " sw_T100=" << res.switch_arm.t100_certified_s.value_or(-1.0)
+                  << " r0_c=" << res.r0_causal_m2ps
+                  << " r1_post=" << res.r1_post_switch_m2ps << std::endl;
+    } catch (const std::exception& e) {
+        payload["threw_exception"] = true;
+        payload["exception_what"] = e.what();
+        std::cout << "[UnifiedAiPilot " << scenario_name << " " << channel_group
+                  << "] EXCEPTION: " << e.what() << std::endl;
+    }
+    return payload;
+}
+
+json runProbe1SciReconfig20261127(const std::string& estimator_spec) {
+    const std::vector<double> b6 = {0.0, 400.0, 800.0, 1200.0, 1600.0, 2000.0};
+    const auto src14 = gf::buildStaggeredTriangulation(
+        b6, {{}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, {}, {}, {}},
+        240.0, 155.0, 100.0, 140.0, 60.0);
+    const auto dst14 = gf::buildStaggeredTriangulation(
+        b6, {{}, {1, 2, 3, 4, 5, 6, 7}, {}, {8, 9, 10, 11, 12, 13, 14}, {}},
+        240.0, 155.0, 100.0, 140.0, 60.0, {false, false, false, true, false});
+    const auto [moves14, resolved14] =
+        gf::planDirectMatchedTransfer(src14, dst14, /*direct_corridor_port=*/true);
+
+    gf::RouteBPipelinedConfig pcfg;
+    pcfg.dt_s = 0.1;
+    pcfg.v_cruise_mps = 25.0;
+    pcfg.accel_mps2 = 2.8;
+    pcfg.d_pipe_m = 60.0;
+    pcfg.d_clear_m = 32.0;
+    pcfg.t_settle_s = 1.0;
+    pcfg.uwb_d_r_m = 850.0;
+    pcfg.uwb_sigma0_m = 0.5;
+    pcfg.uwb_d_max_m = 1200.0;
+    pcfg.link_seed = 20261123;
+    pcfg.fly_through_waypoints = true;
+    pcfg.relaxed_same_dir_funnel = true;
+    pcfg.collision_lambda1 = 0.2;
+    pcfg.collision_lambda2 = 1.0;
+    pcfg.record_timing_stats = true;
+    if (estimator_spec == "sci_all") {
+        pcfg.estimator_mode = gf::EstimatorMode::LocalSecondOrderSci;
+        pcfg.sci_use_active_dag_only = false;
+        pcfg.sci_objective = gf::SciObjective::PositionTrace2D;
+    } else if (estimator_spec == "sci_dag") {
+        pcfg.estimator_mode = gf::EstimatorMode::LocalSecondOrderSci;
+        pcfg.sci_use_active_dag_only = true;
+        pcfg.sci_objective = gf::SciObjective::PositionTrace2D;
+    } else if (estimator_spec == "sci_det4d_all") {
+        pcfg.estimator_mode = gf::EstimatorMode::LocalSecondOrderSci;
+        pcfg.sci_use_active_dag_only = false;
+        pcfg.sci_objective = gf::SciObjective::Determinant4D;
+    } else if (estimator_spec == "sci_det4d_dag") {
+        pcfg.estimator_mode = gf::EstimatorMode::LocalSecondOrderSci;
+        pcfg.sci_use_active_dag_only = true;
+        pcfg.sci_objective = gf::SciObjective::Determinant4D;
+    } else if (estimator_spec == "dekf") {
+        pcfg.estimator_mode = gf::EstimatorMode::InterimMasterDekf;
+        pcfg.sci_use_active_dag_only = false;
+    } else {
+        throw std::invalid_argument("unknown --estimator value: " + estimator_spec);
+    }
+
+    const auto res = gf::runClosedLoopReconfiguration(src14, resolved14, moves14, pcfg);
+    double est_mean_ms = 0.0;
+    double est_p99_ms = 0.0;
+    double tick_mean_ms = 0.0;
+    if (!res.estimator_samples_s.empty()) {
+        std::vector<double> s = res.estimator_samples_s;
+        double sum = 0.0;
+        for (double v : s) sum += v;
+        std::sort(s.begin(), s.end());
+        est_mean_ms = 1000.0 * (sum / static_cast<double>(s.size()));
+        const std::size_t idx = std::min(
+            s.size() - 1,
+            static_cast<std::size_t>(std::floor(0.99 * static_cast<double>(s.size() - 1))));
+        est_p99_ms = 1000.0 * s[idx];
+    }
+    if (!res.tick_total_samples_s.empty()) {
+        double sum = 0.0;
+        for (double v : res.tick_total_samples_s) sum += v;
+        tick_mean_ms = 1000.0 * (sum / static_cast<double>(res.tick_total_samples_s.size()));
+    }
+    json out = {
+        {"provenance", provenanceHeader("route-b-probes-20261127", json(20261123))},
+        {"probe", "probe1_small_belt_14hop_reconfig"},
+        {"estimator_spec", estimator_spec},
+        {"sci_use_active_dag_only", pcfg.sci_use_active_dag_only},
+        {"reconfig", reconfigResultToJson(res)},
+        {"timing", {
+            {"estimator_mean_ms", est_mean_ms},
+            {"estimator_p99_ms", est_p99_ms},
+            {"tick_mean_ms", tick_mean_ms},
+            {"samples", res.estimator_samples_s.size()},
+            {"total_scheduled_range_packets", res.total_scheduled_range_packets},
+            {"total_accepted_range_packets", res.total_accepted_range_packets},
+        }},
+    };
+    std::cout << "[Probe1 Reconfig " << estimator_spec << "] ok=" << res.completed
+              << " reason=" << res.reason
+              << " makespan=" << res.makespan_s
+              << " col=" << res.audit.collision_violations
+              << " ref=" << res.audit.reference_violations
+              << " spd=" << res.audit.axis_speed_violations
+              << " dag=" << res.dag_violations
+              << " sp=" << res.static_parent_violations
+              << " max_eps=" << res.audit.peak_position_scale_radius_m
+              << " max_rho=" << res.audit.peak_velocity_scale_radius_mps
+              << " c_env=" << res.audit.overall_envelope_coverage
+              << " rmse=" << res.audit.position_rmse_m
+              << " est_ms=" << est_mean_ms << std::endl;
+    return out;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::filesystem::path out_dir = "./route_b_outputs";
     std::string mode = "all";
     std::string arm;
+    std::string scenario = "pilot_small_belt_14_k7";
+    std::string channel = "nominal";
+    std::string explicit_out;
+    std::string draw_dir;
+    std::string estimator_spec = "dekf";
+    bool skip_stay = false;
+    double draw_dt = 0.5;
+    std::size_t passes = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--output-dir" && i + 1 < argc) {
@@ -1477,6 +2265,22 @@ int main(int argc, char** argv) {
             mode = argv[++i];
         } else if (arg == "--arm" && i + 1 < argc) {
             arm = argv[++i];
+        } else if (arg == "--scenario" && i + 1 < argc) {
+            scenario = argv[++i];
+        } else if (arg == "--channel" && i + 1 < argc) {
+            channel = argv[++i];
+        } else if (arg == "--out" && i + 1 < argc) {
+            explicit_out = argv[++i];
+        } else if (arg == "--draw-dir" && i + 1 < argc) {
+            draw_dir = argv[++i];
+        } else if (arg == "--draw-dt" && i + 1 < argc) {
+            draw_dt = std::stod(argv[++i]);
+        } else if (arg == "--estimator" && i + 1 < argc) {
+            estimator_spec = argv[++i];
+        } else if (arg == "--skip-stay") {
+            skip_stay = true;
+        } else if (arg == "--passes" && i + 1 < argc) {
+            passes = static_cast<std::size_t>(std::stoul(argv[++i]));
         }
     }
 
@@ -1515,6 +2319,40 @@ int main(int argc, char** argv) {
     }
     if (mode == "all" || mode == "wave9" || mode == "wave9_validations") {
         writeJsonFile(out_dir / "wave9_search_and_timing.json", runWave9Validations());
+    }
+    if (mode == "all" || mode == "wave10" || mode == "wave10_validations") {
+        writeJsonFile(out_dir / "wave10_reversible_and_perturbation.json", runWave10Validations());
+    }
+    if (mode == "all" || mode == "wave11" || mode == "wave11_validations") {
+        writeJsonFile(out_dir / "wave11_berth_2d_and_perturbed_search.json", runWave11Validations());
+    }
+    if (mode == "pending_comparisons_20261126") {
+        writeJsonFile(out_dir / "pending_comparisons_20261126.json", runPendingComparisons20261126());
+    }
+    if (mode == "direct_merge_6uav_20261127") {
+        writeJsonFile(out_dir / "direct_merge_6uav_real_flight.json", runDirectMerge6Uav20261127());
+    }
+    if (mode == "coastal_speed_arm_20261127") {
+        if (arm.empty()) {
+            throw std::invalid_argument("--mode coastal_speed_arm_20261127 requires --arm <spec>");
+        }
+        writeJsonFile(out_dir / ("coastal_speed_" + arm + ".json"), runCoastalSpeedArm20261127(arm));
+    }
+    if (mode == "unified_ai_pilot_20261127") {
+        const std::string suffix = (estimator_spec == "dekf") ? "" : ("_" + estimator_spec);
+        const std::filesystem::path target_path = explicit_out.empty()
+            ? (out_dir / (scenario + "_" + channel + suffix + ".json"))
+            : std::filesystem::path(explicit_out);
+        writeJsonFile(
+            target_path,
+            runUnifiedAiPilot20261127(
+                scenario, channel, draw_dir, draw_dt, estimator_spec, skip_stay, passes));
+    }
+    if (mode == "probe1_sci_reconfig_20261127") {
+        const std::filesystem::path target_path = explicit_out.empty()
+            ? (out_dir / ("probe1_reconfig_sb14_" + estimator_spec + ".json"))
+            : std::filesystem::path(explicit_out);
+        writeJsonFile(target_path, runProbe1SciReconfig20261127(estimator_spec));
     }
     return 0;
 }

@@ -18,6 +18,7 @@ GF_CP_RECORD(RangeMeasurement,GF_CP_F(timestamp_ns);GF_CP_F(edge);GF_CP_F(range_
 GF_CP_RECORD(AcceptedRangeUpdateAudit,GF_CP_F(measurement);GF_CP_F(master);GF_CP_F(innovation);GF_CP_F(innovation_variance);)
 GF_CP_RECORD(RangeGenerationAudit,GF_CP_F(batch);GF_CP_F(edge);GF_CP_F(true_distance_m);GF_CP_F(probability);GF_CP_F(uniform);GF_CP_F(acquired);)
 GF_CP_RECORD(DekfRestartState,GF_CP_F(mobile_ids);GF_CP_F(means);GF_CP_F(propagation_factors);GF_CP_F(correlation_rows);GF_CP_F(fixed_positions);GF_CP_F(version);GF_CP_F(last_measurement);)
+GF_CP_RECORD(LocalSciRestartState,GF_CP_F(mobile_ids);GF_CP_F(means);GF_CP_F(covariances);GF_CP_F(fixed_positions);GF_CP_F(version);)
 GF_CP_RECORD(CertifiedCoverageRestartState,GF_CP_F(truth);GF_CP_F(certified);)
 GF_CP_RECORD(TransitionProposal,GF_CP_F(old_edges);GF_CP_F(new_edge);GF_CP_F(old_edge);GF_CP_F(expected_topology_version);GF_CP_F(expected_estimator_version);)
 GF_CP_RECORD(CertifiedTopologyState,GF_CP_F(valid);GF_CP_F(reason);GF_CP_F(minimum_gamma);)
@@ -55,7 +56,7 @@ GF_CP_RECORD(GrandFinaleSwarmAdapterConfig,
     GF_CP_F(target_homotopy_enabled);GF_CP_F(target_homotopy_braking_acceleration_mps2);GF_CP_F(target_homotopy_rate_gain);GF_CP_F(target_homotopy_workspace_guard_m);
     GF_CP_F(maximum_yaw_rate_radps);GF_CP_F(position_gain);GF_CP_F(velocity_gain);GF_CP_F(estimator_acceleration_variance);GF_CP_F(initial_position_variance_m2);GF_CP_F(initial_velocity_variance_m2);
     GF_CP_F(certified_error_bound_m);GF_CP_F(certified_shadow_single_position_support_m);GF_CP_F(certified_shadow_single_velocity_support_mps);GF_CP_F(certified_shadow_relative_position_support_m);GF_CP_F(certified_shadow_relative_velocity_support_mps);
-    GF_CP_F(maximum_accepted_range_innovation_m);GF_CP_F(range_random_seed);GF_CP_F(range_noise_std_m);GF_CP_F(range_dropout_probability);GF_CP_F(distance_range_availability);GF_CP_F(cbf2026_uwb_channel);GF_CP_F(uncertainty_scale_mode);GF_CP_F(axis_velocity_limit_mps);GF_CP_F(axis_velocity_cbf_gain);GF_CP_F(normalized_range_innovation_gate_sigma);GF_CP_F(minimal_runtime_gating);
+    GF_CP_F(maximum_accepted_range_innovation_m);GF_CP_F(range_random_seed);GF_CP_F(range_noise_std_m);GF_CP_F(range_dropout_probability);GF_CP_F(distance_range_availability);GF_CP_F(cbf2026_uwb_channel);GF_CP_F(uncertainty_scale_mode);GF_CP_F(axis_velocity_limit_mps);GF_CP_F(axis_velocity_cbf_gain);GF_CP_F(normalized_range_innovation_gate_sigma);GF_CP_F(minimal_runtime_gating);GF_CP_F(estimator_mode);GF_CP_F(sci_use_active_dag_only);GF_CP_F(sci_objective);GF_CP_F(skip_legacy_swarm_ground_truth_grid);
     GF_CP_F(sensor_radius_m);GF_CP_F(coverage_footprint_kind);GF_CP_F(coverage_inner_radius_m);GF_CP_F(coverage_half_angle_rad);
     GF_CP_F(reference_distance_m);GF_CP_F(add_reference_distance_m);GF_CP_F(reference_uncertainty_m);GF_CP_F(uncertainty_sigma);GF_CP_F(maximum_reference_position_eigenvalue_m2);GF_CP_F(maximum_posterior_eigenvalue_m2);GF_CP_F(maximum_range_aoi_s);GF_CP_F(minimum_range_quality);
     GF_CP_F(collision_distance_m);GF_CP_F(collision_lambda1);GF_CP_F(collision_lambda2);GF_CP_F(residual_tolerance);GF_CP_F(qp_oracle_tolerance);GF_CP_F(boundary);GF_CP_F(gamma_feedback_selection);GF_CP_F(predictive_gamma_tau_mps2);GF_CP_F(gamma_feedback_homotopy_segments);GF_CP_F(gamma_feedback_tolerance);GF_CP_F(progress_compatibility);
@@ -97,9 +98,17 @@ class FullStateCheckpoint {
     }
     static void adapter(Fields& f,GrandFinaleSwarmAdapter& v) {
 #define F(x) f(#x,v.x)
-        auto ekf=v.estimator_.restartState();f("estimator",ekf);
+        if (v.config_.estimator_mode == EstimatorMode::LocalSecondOrderSci) {
+            auto sci = v.sci_estimator_.restartState();
+            f("sci_estimator", sci);
+            if (f.loading) { v.sci_estimator_.restoreRestartState(sci); }
+        } else {
+            auto ekf = v.estimator_.restartState();
+            f("estimator", ekf);
+            if (f.loading) { v.estimator_.restoreRestartState(ekf); }
+        }
         auto masks=v.coverage_.restartState();f("coverage",masks);
-        if(f.loading){v.estimator_.restoreRestartState(ekf);v.coverage_.restoreRestartState(masks);}
+        if(f.loading){v.coverage_.restoreRestartState(masks);}
         Json sup=f.loading?f.object.at("supervisor"):Json::object();Fields sf{sup,f.loading,{}};supervisor(sf,v.supervisor_);sf.finish();
         f.names.insert("supervisor");if(!f.loading)f.object["supervisor"]=std::move(sup);
         F(limiting_family_memory_);F(throttle_telemetry_active);F(throttle_telemetry_s);F(throttle_telemetry_min_gamma);F(throttle_telemetry_owner);
