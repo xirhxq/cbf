@@ -887,6 +887,7 @@ inline UnifiedAiSmokeResult runUnifiedAiSearchAndReturnSmoke(
         scen.mobile_ids, scen.fixed_positions, mcfg.d_safe_m, mcfg.d_dep_m, mcfg.v_axis_mps,
         3.0, UncertaintyScaleMode::TraceRoot, mcfg.dt_s);
     UnifiedAiSearchPolicy policy(spec.initial_tri, scfg);
+    policy.preinitializeGrid(adapter.coverage().certifiedGrid());
 
     UnifiedAiSmokeResult res;
     const std::size_t search_ticks = static_cast<std::size_t>(std::llround(search_s / mcfg.dt_s));
@@ -998,6 +999,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
         mcfg.d_plan_m, mcfg.y_min_m, mcfg.d_sep_min_m, mcfg.cell_size_m);
 
     UnifiedAiSearchPolicy prefix_policy(spec.initial_tri, scfg);
+    prefix_policy.preinitializeGrid(adapter_prefix.coverage().certifiedGrid());
     route_b_mission_detail::StageSpeedCollector prefix_speed_col;
     unified_pilot_detail::OnboardTimingAndCommCollector prefix_timing_col(
         scen.mobile_ids.size(), mcfg.dt_s, mcfg.estimator_mode);
@@ -1574,6 +1576,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
                         out.switch_arm.dag_violations = pipe_session->dagViolations();
                         out.switch_arm.total_mbb_swaps = pipe_session->totalMbbSwaps();
                         post_policy.emplace(resolved_target, scfg);
+                        post_policy->preinitializeGrid(adapter_sw.coverage().certifiedGrid());
                         sweep_last_progress_t_s = t_s;
                         sweep_last_progress_eff_cov = compute_eff_cov(
                             out.switch_arm.completed_passes, adapter_sw.coverage().certifiedFraction());

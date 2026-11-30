@@ -694,6 +694,10 @@ public:
     std::size_t compactionCount() const { return compaction_count_; }
     std::size_t aimWindowHitCount() const { return aim_window_hits_; }
     std::size_t aimWindowFallbackCount() const { return aim_window_fallbacks_; }
+    bool isGridInitialized() const { return grid_initialized_; }
+    void preinitializeGrid(const GridWorld& cert_grid) {
+        ensureGridInitialized(cert_grid);
+    }
 
     void resetUncertifiedForNextPass() {
         uncertified_valid_indices_ = valid_indices_;

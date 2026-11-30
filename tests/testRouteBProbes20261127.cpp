@@ -801,3 +801,88 @@ TEST_CASE("Phase 3B: parallel 2x12 Stay under Local 4D SCI advances smoothly pas
     CHECK(au.axis_speed_violations == 0);
     CHECK(adapter.coverage().falseCertifiedCount() == 0);
 }
+
+TEST_CASE("Phase 3C: preinitializing search grid before timed loop is bit-exact and removes t=0 guidance spike") {
+    auto spec = gf::buildUnifiedPilotScenarioSpec("pilot_small_belt_14_k7");
+    gf::UnifiedPilotMissionConfig mcfg;
+    mcfg.scenario_name = spec.name;
+    mcfg.channel_group = "nominal";
+    mcfg.estimator_mode = gf::EstimatorMode::LocalSecondOrderSci;
+    mcfg.sci_use_active_dag_only = false;
+    mcfg.sci_objective = gf::SciObjective::Determinant4D;
+
+    // 1. Direct bit-exactness + tick=0 latency check between lazy vs preinitialized policy
+    json settings_a, settings_b;
+    gf::GrandFinaleSwarmAdapterConfig acfg_a, acfg_b;
+    gf::Task10p10Scenario scen_a, scen_b;
+    gf::unified_pilot_detail::buildPilotAdapterSetup(spec, mcfg, settings_a, acfg_a, scen_a);
+    gf::unified_pilot_detail::buildPilotAdapterSetup(spec, mcfg, settings_b, acfg_b, scen_b);
+    Swarm swarm_a(settings_a), swarm_b(settings_b);
+    gf::GrandFinaleSwarmAdapter adapter_a(
+        swarm_a, scen_a.mobile_ids, scen_a.fixed_positions, scen_a.initial_topology, acfg_a);
+    gf::GrandFinaleSwarmAdapter adapter_b(
+        swarm_b, scen_b.mobile_ids, scen_b.fixed_positions, scen_b.initial_topology, acfg_b);
+    REQUIRE(adapter_a.initializeStageZero().initialized);
+    REQUIRE(adapter_b.initializeStageZero().initialized);
+
+    const auto scfg = gf::unified_pilot_detail::toSearchConfig(mcfg);
+    gf::UnifiedAiSearchPolicy lazy_policy(spec.initial_tri, scfg);
+    gf::UnifiedAiSearchPolicy pre_policy(spec.initial_tri, scfg);
+    CHECK(!lazy_policy.isGridInitialized());
+    CHECK(!pre_policy.isGridInitialized());
+    pre_policy.preinitializeGrid(adapter_b.coverage().certifiedGrid());
+    CHECK(pre_policy.isGridInitialized());
+
+    double lazy_tick0_per_uav_ms = 0.0;
+    double pre_tick0_per_uav_ms = 0.0;
+    const double inv_n = 1.0 / static_cast<double>(scen_a.mobile_ids.size());
+    for (std::size_t tick = 0; tick < 20; ++tick) {
+        const auto snap_a = adapter_a.runtimeSnapshot();
+        const auto snap_b = adapter_b.runtimeSnapshot();
+        std::map<gf::NodeId, Eigen::Vector2d> nom_a, nom_b;
+        std::map<gf::NodeId, double> yaw_a, yaw_b;
+
+        const auto ta0 = std::chrono::steady_clock::now();
+        lazy_policy.computeCommands(swarm_a, adapter_a, snap_a.estimate, tick, nom_a, yaw_a);
+        const double dt_a_ms = 1.0e3 * std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - ta0).count() * inv_n;
+
+        const auto tb0 = std::chrono::steady_clock::now();
+        pre_policy.computeCommands(swarm_b, adapter_b, snap_b.estimate, tick, nom_b, yaw_b);
+        const double dt_b_ms = 1.0e3 * std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - tb0).count() * inv_n;
+
+        if (tick == 0) {
+            lazy_tick0_per_uav_ms = dt_a_ms;
+            pre_tick0_per_uav_ms = dt_b_ms;
+        }
+        REQUIRE(nom_a.size() == nom_b.size());
+        REQUIRE(yaw_a.size() == yaw_b.size());
+        for (gf::NodeId id : scen_a.mobile_ids) {
+            CHECK(nom_a.at(id).x() == nom_b.at(id).x());
+            CHECK(nom_a.at(id).y() == nom_b.at(id).y());
+            CHECK(yaw_a.at(id) == yaw_b.at(id));
+        }
+        const auto st_a = adapter_a.stepWithNominalAndYawRates(nom_a, yaw_a);
+        const auto st_b = adapter_b.stepWithNominalAndYawRates(nom_b, yaw_b);
+        REQUIRE(st_a.advanced);
+        REQUIRE(st_b.advanced);
+    }
+    CHECK(adapter_a.coverage().certifiedCoveredCount() == adapter_b.coverage().certifiedCoveredCount());
+    CHECK(adapter_a.coverage().truthCoveredCount() == adapter_b.coverage().truthCoveredCount());
+    std::cout << "[Phase 3C Preinit] tick0 per-UAV lazy=" << lazy_tick0_per_uav_ms
+              << "ms pre=" << pre_tick0_per_uav_ms << "ms\n";
+    CHECK(pre_tick0_per_uav_ms < 0.25 * lazy_tick0_per_uav_ms);
+    CHECK(pre_tick0_per_uav_ms < 0.5);
+
+    // 2. End-to-end UnifiedAiPilot check: both Stay (t=0) and post-reconfig Sweep exclude lazy grid init
+    spec.max_mission_s = 5.0;
+    spec.target_tri = spec.initial_tri;
+    const auto res = gf::runUnifiedAiPilotMissionWithSpec(mcfg, spec);
+    std::cout << "[Phase 3C Pilot 5s] stay guid_max="
+              << res.stay.onboard_timing_and_comm.guidance_yaw_per_uav_ms.max_ms
+              << "ms switch guid_max="
+              << res.switch_arm.onboard_timing_and_comm.guidance_yaw_per_uav_ms.max_ms << "ms\n";
+    CHECK(res.stay.onboard_timing_and_comm.guidance_yaw_per_uav_ms.max_ms < 1.0);
+    CHECK(res.switch_arm.onboard_timing_and_comm.guidance_yaw_per_uav_ms.max_ms < 1.0);
+}
