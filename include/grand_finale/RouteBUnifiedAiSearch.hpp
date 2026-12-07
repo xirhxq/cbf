@@ -41,6 +41,12 @@ struct UnifiedAiSearchConfig {
     double d_sep_min_m = 30.0;
     double d_pipe_m = 60.0;
     double collision_lambda1 = 0.2;
+    bool fully_adaptive = false;
+    double d_dep_m = 850.0;
+    double ref_lambda1 = 0.2;
+    double ref_lambda2 = 1.0;
+    double cone_margin_m = 25.0;
+    double track_margin_m = 12.0;
 };
 
 struct UnifiedAiDiskConstraint {
@@ -73,6 +79,117 @@ struct UnifiedAiUnit {
     double d_plan_m = 780.0;
     double y_min_m = 60.0;
     double d_sep_min_m = 30.0;
+    bool use_per_edge_d_max = false;
+    std::map<std::pair<NodeId, NodeId>, double> edge_d_max;
+
+    double edgeLimit(NodeId id, NodeId p) const {
+        if (!use_per_edge_d_max) return d_plan_m;
+        const auto it = edge_d_max.find({id, p});
+        return (it != edge_d_max.end()) ? it->second : d_plan_m;
+    }
+
+    void updateAdaptiveEdgeLimits(
+        const std::map<NodeId, double>& est_eps,
+        const std::map<NodeId, double>& est_rho,
+        double d_dep_m = 850.0,
+        double ref_lambda1 = 0.2,
+        double track_margin_m = 12.0,
+        double ref_lambda2 = 1.0,
+        double a_max_mps2 = 5.5,
+        const std::map<NodeId, Eigen::Vector2d>* cur_positions = nullptr) {
+        use_per_edge_d_max = true;
+        edge_d_max.clear();
+        outer_disks.clear();
+        r_max_bound_m = std::numeric_limits<double>::infinity();
+        const double l1 = std::max(1.0e-6, ref_lambda1);
+        const double l2 = std::max(1.0e-6, ref_lambda2);
+        const double inv_rate_sum = (1.0 / l1) + (1.0 / l2);
+        const double inv_l1_l2 = 1.0 / (l1 * l2);
+        const double d_floor = d_sep_min_m + 10.0;
+        for (NodeId id : members) {
+            const auto& ps = parents.at(id);
+            const Eigen::Matrix2d& ai = A.at(id);
+            const double norm_ai = simMatrixNorm(ai);
+            const double ei = est_eps.count(id) ? est_eps.at(id) : 0.0;
+            const double ri = est_rho.count(id) ? est_rho.at(id) : 0.0;
+            for (NodeId p : {ps.first, ps.second}) {
+                const bool p_is_beacon = (beacons.count(p) != 0);
+                const double ep = p_is_beacon ? 0.0 : (est_eps.count(p) ? est_eps.at(p) : 0.0);
+                const double rp = p_is_beacon ? 0.0 : (est_rho.count(p) ? est_rho.at(p) : 0.0);
+                const double eps_sum = ei + ep;
+                const double rho_sum = ri + rp;
+                double d_ref_cur = 0.0;
+                if (cur_positions != nullptr && cur_positions->count(id) != 0 &&
+                    (p_is_beacon || cur_positions->count(p) != 0)) {
+                    const Eigen::Vector2d& pi = cur_positions->at(id);
+                    const Eigen::Vector2d& pp = p_is_beacon ? beacons.at(p) : cur_positions->at(p);
+                    d_ref_cur = (pi - pp).norm();
+                } else {
+                    const Eigen::Vector2d& pp = p_is_beacon ? beacons.at(p) : nominal_slots.at(p);
+                    d_ref_cur = (nominal_slots.at(id) - pp).norm();
+                }
+                const double sin_arg = std::clamp(eps_sum / std::max(d_ref_cur, 100.0), 0.0, 0.95);
+                const double delta_dir = 2.0 * std::sin(0.5 * std::asin(sin_arg));
+                const double c_share = p_is_beacon ? 1.0 : 2.0;
+                const double cone_term =
+                    (c_share * std::sqrt(2.0) * a_max_mps2 * delta_dir) * inv_l1_l2;
+                const double d_eff = std::max(
+                    d_floor,
+                    d_dep_m - eps_sum - inv_rate_sum * rho_sum - cone_term - track_margin_m);
+                edge_d_max[{id, p}] = d_eff;
+                if (p_is_beacon) {
+                    const Eigen::Vector2d c = pivot + A_inv.at(id) * (beacons.at(p) - pivot);
+                    const double rad = d_eff / norm_ai;
+                    outer_disks.push_back({c, rad});
+                    r_max_bound_m = std::min(r_max_bound_m, (c - pivot).norm() + rad);
+                } else {
+                    const Eigen::Matrix2d diff_a = ai - A.at(p);
+                    const double n_diff = simMatrixNorm(diff_a);
+                    if (n_diff > 1.0e-12) {
+                        const double rad = d_eff / n_diff;
+                        outer_disks.push_back({pivot, rad});
+                        r_max_bound_m = std::min(r_max_bound_m, rad);
+                    }
+                }
+            }
+        }
+    }
+
+    std::optional<Eigen::Vector2d> feasibleAnchor(
+        const std::vector<UnifiedAiHalfspaceConstraint>* extra_halfspaces = nullptr) const {
+        if (isFeasibleVirtualTarget(nominal_head, 1.0e-6, extra_halfspaces)) {
+            return nominal_head;
+        }
+        if (!use_per_edge_d_max) {
+            return std::nullopt;
+        }
+        const Eigen::Vector2d nom_vec = nominal_head - pivot;
+        const double nom_norm = nom_vec.norm();
+        if (nom_norm <= 1.0e-9) return std::nullopt;
+        double alpha_upper = 1.0;
+        for (NodeId id : members) {
+            const auto& ps = parents.at(id);
+            for (NodeId p : {ps.first, ps.second}) {
+                if (beacons.count(p) == 0) {
+                    const double nom_e = (nominal_slots.at(id) - nominal_slots.at(p)).norm();
+                    if (nom_e > 1.0e-9) {
+                        alpha_upper = std::min(alpha_upper, edgeLimit(id, p) / nom_e);
+                    }
+                }
+            }
+        }
+        const double alpha_min = r_min_m / nom_norm;
+        if (alpha_upper < alpha_min) return std::nullopt;
+        for (const double frac : {0.999, 0.98, 0.92, 0.85, 0.75, 0.65, 0.55, 0.45, 0.35}) {
+            const double a = alpha_upper * frac;
+            if (a < alpha_min) continue;
+            const Eigen::Vector2d cand = pivot + a * nom_vec;
+            if (isFeasibleVirtualTarget(cand, 1.0e-6, extra_halfspaces)) {
+                return cand;
+            }
+        }
+        return std::nullopt;
+    }
 
     static double simMatrixNorm(const Eigen::Matrix2d& m) {
         return std::hypot(m(0, 0), m(1, 0));
@@ -135,7 +252,8 @@ struct UnifiedAiUnit {
             const auto& ps = parents.at(id);
             for (NodeId p : {ps.first, ps.second}) {
                 const Eigen::Vector2d ppos = beacons.count(p) ? beacons.at(p) : q.at(p);
-                if ((q.at(id) - ppos).norm() > d_plan_m + tol) return false;
+                const double lim = edgeLimit(id, p);
+                if ((q.at(id) - ppos).norm() > lim + tol) return false;
             }
             for (NodeId bid : direct_beacon_ids) {
                 if ((q.at(id) - beacons.at(bid)).norm() < d_sep_min_m - tol) return false;
@@ -154,23 +272,26 @@ struct UnifiedAiUnit {
     Eigen::Vector2d projectVirtualTarget(
         const Eigen::Vector2d& raw,
         const std::vector<UnifiedAiHalfspaceConstraint>* extra_halfspaces = nullptr) const {
-        if (!raw.allFinite()) return nominal_head;
+        if (!raw.allFinite()) {
+            const auto anc = feasibleAnchor(extra_halfspaces);
+            return anc.has_value() ? *anc : nominal_head;
+        }
         if (isFeasibleVirtualTarget(raw, 1.0e-6, extra_halfspaces)) return raw;
 
-        auto bisect_toward_nominal = [&](const Eigen::Vector2d& pt) -> Eigen::Vector2d {
+        auto bisect_toward_anchor = [&](const Eigen::Vector2d& pt, const Eigen::Vector2d& anchor) -> Eigen::Vector2d {
             if (isFeasibleVirtualTarget(pt, 1.0e-6, extra_halfspaces)) return pt;
             double lo = 0.0;
             double hi = 1.0;
             for (int it = 0; it < 36; ++it) {
                 const double mid = 0.5 * (lo + hi);
-                const Eigen::Vector2d cand = (1.0 - mid) * nominal_head + mid * pt;
+                const Eigen::Vector2d cand = (1.0 - mid) * anchor + mid * pt;
                 if (isFeasibleVirtualTarget(cand, 1.0e-6, extra_halfspaces)) {
                     lo = mid;
                 } else {
                     hi = mid;
                 }
             }
-            return ((1.0 - lo) * nominal_head + lo * pt).eval();
+            return ((1.0 - lo) * anchor + lo * pt).eval();
         };
 
         // Dykstra-style cyclic projection onto convex outer constraints (disks + halfspaces)
@@ -230,7 +351,14 @@ struct UnifiedAiUnit {
         }
 
         if (!isFeasibleVirtualTarget(cur, 1.0e-5, extra_halfspaces)) {
-            cur = bisect_toward_nominal(cur);
+            if (!use_per_edge_d_max) {
+                cur = bisect_toward_anchor(cur, nominal_head);
+            } else {
+                const auto anc = feasibleAnchor(extra_halfspaces);
+                if (anc.has_value()) {
+                    cur = bisect_toward_anchor(cur, *anc);
+                }
+            }
         }
         return cur;
     }
@@ -241,15 +369,24 @@ struct UnifiedAiUnit {
      */
     bool isCellReachable(
         const Eigen::Vector2d& cell,
-        double effective_sensor_radius_m) const {
+        double effective_sensor_radius_m,
+        const std::map<NodeId, double>* member_eff_r = nullptr) const {
         if ((cell - pivot).norm() > r_max_bound_m + effective_sensor_radius_m + 1.0e-3) {
             return false;
         }
         const double r2 = effective_sensor_radius_m * effective_sensor_radius_m;
         auto covers = [&](const Eigen::Vector2d& g) {
+            if (use_per_edge_d_max && !isFeasibleVirtualTarget(g, 1.0e-3)) {
+                return false;
+            }
             const Eigen::Vector2d dg = g - pivot;
             for (NodeId id : members) {
-                if ((pivot + A.at(id) * dg - cell).squaredNorm() <= r2) {
+                double lim2 = r2;
+                if (member_eff_r != nullptr) {
+                    const auto it = member_eff_r->find(id);
+                    if (it != member_eff_r->end()) lim2 = it->second * it->second;
+                }
+                if ((pivot + A.at(id) * dg - cell).squaredNorm() <= lim2) {
                     return true;
                 }
             }
@@ -278,15 +415,24 @@ struct UnifiedAiUnit {
         const Eigen::Vector2d& current_g,
         double effective_sensor_radius_m,
         double preferred_standoff_m = 130.0,
-        const std::vector<UnifiedAiHalfspaceConstraint>* extra_halfspaces = nullptr) const {
+        const std::vector<UnifiedAiHalfspaceConstraint>* extra_halfspaces = nullptr,
+        const std::map<NodeId, double>* member_eff_r = nullptr) const {
         if ((cell - pivot).norm() > r_max_bound_m + effective_sensor_radius_m + 1.0e-3) {
             return std::nullopt;
         }
         const double r2 = effective_sensor_radius_m * effective_sensor_radius_m;
         auto covers = [&](const Eigen::Vector2d& g) {
+            if (use_per_edge_d_max && !isFeasibleVirtualTarget(g, 1.0e-3, extra_halfspaces)) {
+                return false;
+            }
             const Eigen::Vector2d dg = g - pivot;
             for (NodeId id : members) {
-                if ((pivot + A.at(id) * dg - cell).squaredNorm() <= r2) {
+                double lim2 = r2;
+                if (member_eff_r != nullptr) {
+                    const auto it = member_eff_r->find(id);
+                    if (it != member_eff_r->end()) lim2 = it->second * it->second;
+                }
+                if ((pivot + A.at(id) * dg - cell).squaredNorm() <= lim2) {
                     return true;
                 }
             }
@@ -634,7 +780,13 @@ public:
         const UnifiedAiSearchConfig& cfg = {})
         : tri_(active_tri),
           cfg_(cfg),
-          units_(extractUnifiedAiUnits(active_tri, cfg.d_plan_m, cfg.y_min_m, cfg.d_sep_min_m)) {
+          units_(extractUnifiedAiUnits(
+              active_tri,
+              cfg.fully_adaptive
+                  ? std::max(cfg.d_sep_min_m + 10.0, cfg.d_dep_m - cfg.cone_margin_m)
+                  : cfg.d_plan_m,
+              cfg.y_min_m,
+              cfg.d_sep_min_m)) {
         for (std::size_t ui = 0; ui < units_.size(); ++ui) {
             g_cur_.push_back(units_[ui].nominal_head);
             g_goal_.push_back(units_[ui].nominal_head);
@@ -691,6 +843,219 @@ public:
         return uncertified_reachable_indices_.size();
     }
 
+    struct RealtimeReachabilityStatus {
+        std::size_t reachable_uncertified = 0;
+        std::size_t unreachable_uncertified = 0;
+    };
+
+    RealtimeReachabilityStatus evaluateRealtimeReachability(
+        const GridWorld& cert_grid,
+        const JointEstimateSnapshot& estimate,
+        int cert_covered_count = -1) {
+        ensureGridInitialized(cert_grid);
+        compactUncertifiedLists(cert_grid, cert_covered_count);
+        if (!cfg_.fully_adaptive) {
+            const std::size_t unreach =
+                (uncertified_valid_indices_.size() > uncertified_reachable_indices_.size())
+                    ? (uncertified_valid_indices_.size() - uncertified_reachable_indices_.size())
+                    : 0;
+            return {uncertified_reachable_indices_.size(), unreach};
+        }
+        if (uncertified_valid_indices_.empty()) return {0, 0};
+
+        std::map<NodeId, Eigen::Vector2d> est_pos_map;
+        std::map<NodeId, double> est_eps, est_rho;
+        for (std::size_t i = 0; i < estimate.mobile_ids.size(); ++i) {
+            const NodeId id = estimate.mobile_ids[i];
+            est_pos_map[id] = estimate.mean.segment<2>(4 * static_cast<Eigen::Index>(i));
+            const double raw_eps = detail::positionScaleRadius(
+                estimate, id, 3.0, UncertaintyScaleMode::TraceRoot);
+            const double raw_rho = detail::velocityScaleRadius(
+                estimate, id, 3.0, UncertaintyScaleMode::TraceRoot);
+            const auto eit = reach_eps_envelope_.find(id);
+            const auto rit = reach_rho_envelope_.find(id);
+            est_eps[id] = (eit != reach_eps_envelope_.end()) ? std::max(raw_eps, eit->second) : raw_eps;
+            est_rho[id] = (rit != reach_rho_envelope_.end()) ? std::max(raw_rho, rit->second) : raw_rho;
+        }
+        std::vector<UnifiedAiUnit> eval_units = units_;
+        std::vector<std::map<NodeId, double>> unit_member_eff_r(eval_units.size());
+        std::vector<double> unit_max_eff_r(eval_units.size(), 10.0);
+        for (std::size_t ui = 0; ui < eval_units.size(); ++ui) {
+            eval_units[ui].updateAdaptiveEdgeLimits(
+                est_eps, est_rho, cfg_.d_dep_m, cfg_.ref_lambda1, cfg_.track_margin_m,
+                cfg_.ref_lambda2, cfg_.a_max_mps2, &est_pos_map);
+            double max_r = 10.0;
+            for (NodeId id : eval_units[ui].members) {
+                const double eff_id = std::max(
+                    10.0,
+                    cfg_.sensor_radius_m - std::max(cfg_.delta_res_m, est_eps.at(id)));
+                unit_member_eff_r[ui][id] = eff_id;
+                max_r = std::max(max_r, eff_id);
+            }
+            unit_max_eff_r[ui] = max_r;
+        }
+
+        std::size_t unreachable_count =
+            (uncertified_valid_indices_.size() > uncertified_reachable_indices_.size())
+                ? (uncertified_valid_indices_.size() - uncertified_reachable_indices_.size())
+                : 0;
+        if (unreachable_count == 0) {
+            for (int idx : uncertified_reachable_indices_) {
+                const std::size_t uidx = static_cast<std::size_t>(idx);
+                if (cert_grid.vis[uidx]) continue;
+                const Eigen::Vector2d& c = cell_centers_[uidx];
+                bool within_any_bound = false;
+                for (std::size_t ui = 0; ui < eval_units.size(); ++ui) {
+                    if (!unit_reachable_masks_[ui][uidx]) continue;
+                    if ((c - eval_units[ui].pivot).norm() <=
+                        eval_units[ui].r_max_bound_m + unit_max_eff_r[ui] + 1.0e-3) {
+                        within_any_bound = true;
+                        break;
+                    }
+                }
+                if (!within_any_bound) {
+                    unreachable_count = 1;
+                    break;
+                }
+            }
+        }
+
+        // O(1) fast path: check current assigned task cells first
+        for (std::size_t ui = 0; ui < eval_units.size(); ++ui) {
+            const int tidx = (ui < task_cell_idx_.size()) ? task_cell_idx_[ui] : -1;
+            if (tidx >= 0 && !cert_grid.vis[static_cast<std::size_t>(tidx)]) {
+                if (eval_units[ui].isCellReachable(
+                        cell_centers_[static_cast<std::size_t>(tidx)],
+                        unit_max_eff_r[ui],
+                        &unit_member_eff_r[ui])) {
+                    return {1, unreachable_count};
+                }
+            }
+        }
+        for (int idx : uncertified_reachable_indices_) {
+            const std::size_t uidx = static_cast<std::size_t>(idx);
+            if (cert_grid.vis[uidx]) continue;
+            const Eigen::Vector2d& c = cell_centers_[uidx];
+            for (std::size_t ui = 0; ui < eval_units.size(); ++ui) {
+                if (!unit_reachable_masks_[ui][uidx]) continue;
+                if ((c - eval_units[ui].pivot).norm() >
+                    eval_units[ui].r_max_bound_m + unit_max_eff_r[ui] + 1.0e-3) {
+                    continue;
+                }
+                if (eval_units[ui].isCellReachable(c, unit_max_eff_r[ui], &unit_member_eff_r[ui])) {
+                    return {1, unreachable_count};
+                }
+            }
+        }
+        return {0, std::max<std::size_t>(1, unreachable_count)};
+    }
+
+    std::size_t remainingRealtimeReachableUncertifiedCount(
+        const GridWorld& cert_grid,
+        const JointEstimateSnapshot& estimate,
+        int cert_covered_count = -1) {
+        return evaluateRealtimeReachability(cert_grid, estimate, cert_covered_count)
+            .reachable_uncertified;
+    }
+
+    void updateUnitAdaptiveLimitsForTest(
+        std::size_t ui,
+        const std::map<NodeId, double>& est_eps,
+        const std::map<NodeId, double>& est_rho,
+        const std::map<NodeId, Eigen::Vector2d>* cur_positions = nullptr) {
+        units_.at(ui).updateAdaptiveEdgeLimits(
+            est_eps, est_rho, cfg_.d_dep_m, cfg_.ref_lambda1, cfg_.track_margin_m,
+            cfg_.ref_lambda2, cfg_.a_max_mps2, cur_positions);
+    }
+
+    Eigen::Vector2d computeAdaptiveVirtualTargetStep(
+        std::size_t ui,
+        const Eigen::Vector2d& g_cur,
+        const Eigen::Vector2d& raw_target_g,
+        const std::map<NodeId, double>& est_rho,
+        bool return_to_nominal) const {
+        double v_unit_cap = cfg_.v_axis_mps;
+        for (NodeId id : units_[ui].members) {
+            const double v_id_cap = computeEffectiveNominalSpeedCap(
+                cfg_.v_axis_mps, est_rho.at(id), cfg_.a_max_mps2, cfg_.dt_s);
+            const double norm_a = cfg_.fully_adaptive
+                ? std::max(1.0, UnifiedAiUnit::simMatrixNorm(units_[ui].A.at(id)))
+                : 1.0;
+            v_unit_cap = std::min(v_unit_cap, v_id_cap / norm_a);
+        }
+        const Eigen::Vector2d target_g =
+            (cfg_.fully_adaptive && !units_[ui].isFeasibleVirtualTarget(raw_target_g))
+                ? units_[ui].projectVirtualTarget(raw_target_g)
+                : raw_target_g;
+        const Eigen::Vector2d d = target_g - g_cur;
+        const double dnorm = d.norm();
+        double step_lim = v_unit_cap * cfg_.dt_s;
+        if (return_to_nominal) {
+            const double a_ret = std::max(0.5, cfg_.return_accel_mps2);
+            const double v_g_cap = std::min(v_unit_cap, std::sqrt(2.0 * a_ret * dnorm));
+            step_lim = std::max(0.05, v_g_cap * cfg_.dt_s);
+        }
+        Eigen::Vector2d g_next = (dnorm <= step_lim || dnorm <= 1.0e-12)
+            ? target_g
+            : (g_cur + d * (step_lim / dnorm)).eval();
+        if (!units_[ui].isFeasibleVirtualTarget(g_next)) {
+            g_next = units_[ui].projectVirtualTarget(g_next);
+        }
+        if (cfg_.fully_adaptive && units_[ui].isFeasibleVirtualTarget(g_cur)) {
+            const auto q_cur = units_[ui].liftMembers(g_cur);
+            auto q_nxt = units_[ui].liftMembers(g_next);
+            double max_ratio = 1.0;
+            for (NodeId id : units_[ui].members) {
+                const double v_id_cap = computeEffectiveNominalSpeedCap(
+                    cfg_.v_axis_mps, est_rho.at(id), cfg_.a_max_mps2, cfg_.dt_s);
+                const double max_disp = std::max(1.0e-6, v_id_cap * cfg_.dt_s);
+                const double disp = (q_nxt.at(id) - q_cur.at(id)).norm();
+                max_ratio = std::max(max_ratio, disp / max_disp);
+            }
+            if (max_ratio > 1.0 + 1.0e-9) {
+                const Eigen::Vector2d g_scaled =
+                    (g_cur + (g_next - g_cur) / max_ratio).eval();
+                if (units_[ui].isFeasibleVirtualTarget(g_scaled)) {
+                    g_next = g_scaled;
+                    q_nxt = units_[ui].liftMembers(g_next);
+                }
+            }
+            // Linear HOCBF outward-rate taper as reference distance approaches d_eff.
+            const double l1 = std::max(1.0e-6, cfg_.ref_lambda1);
+            const double l2 = std::max(1.0e-6, cfg_.ref_lambda2);
+            const double k_out = 0.70 * (l1 * l2) / (l1 + l2);
+            double alpha_out = 1.0;
+            for (NodeId id : units_[ui].members) {
+                const auto& ps = units_[ui].parents.at(id);
+                for (NodeId p : {ps.first, ps.second}) {
+                    const bool p_is_beacon = (units_[ui].beacons.count(p) != 0);
+                    const Eigen::Vector2d& p_cur =
+                        p_is_beacon ? units_[ui].beacons.at(p) : q_cur.at(p);
+                    const Eigen::Vector2d& p_cand =
+                        p_is_beacon ? units_[ui].beacons.at(p) : q_nxt.at(p);
+                    const double d_cur = (q_cur.at(id) - p_cur).norm();
+                    const double d_cand = (q_nxt.at(id) - p_cand).norm();
+                    if (d_cand > d_cur + 1.0e-9) {
+                        const double d_lim = units_[ui].edgeLimit(id, p);
+                        const double v_out_max = k_out * std::max(0.0, d_lim - d_cur);
+                        const double v_out_step = (d_cand - d_cur) / cfg_.dt_s;
+                        if (v_out_step > v_out_max + 1.0e-9) {
+                            alpha_out = std::min(alpha_out, v_out_max / v_out_step);
+                        }
+                    }
+                }
+            }
+            if (alpha_out < 1.0 - 1.0e-9) {
+                const Eigen::Vector2d g_tapered =
+                    (g_cur + std::clamp(alpha_out, 0.0, 1.0) * (g_next - g_cur)).eval();
+                if (units_[ui].isFeasibleVirtualTarget(g_tapered)) {
+                    g_next = g_tapered;
+                }
+            }
+        }
+        return g_next;
+    }
+
     std::size_t compactionCount() const { return compaction_count_; }
     std::size_t aimWindowHitCount() const { return aim_window_hits_; }
     std::size_t aimWindowFallbackCount() const { return aim_window_fallbacks_; }
@@ -713,6 +1078,8 @@ public:
         }
         targets_initialized_ = false;
         last_compact_cert_count_ = -1;
+        reach_eps_envelope_.clear();
+        reach_rho_envelope_.clear();
     }
 
     void computeCommands(
@@ -739,6 +1106,31 @@ public:
         }
         for (const auto& robot : swarm.robots) {
             cur_yaw[static_cast<NodeId>(robot->id)] = robot->model->getStateVariable("yawRad");
+        }
+
+        if (cfg_.fully_adaptive) {
+            constexpr double kDecayKeep = 0.995;
+            for (const auto& [id, eps_now] : est_eps) {
+                auto it = reach_eps_envelope_.find(id);
+                if (it == reach_eps_envelope_.end() || eps_now >= it->second) {
+                    reach_eps_envelope_[id] = eps_now;
+                } else {
+                    it->second = kDecayKeep * it->second + (1.0 - kDecayKeep) * eps_now;
+                }
+            }
+            for (const auto& [id, rho_now] : est_rho) {
+                auto it = reach_rho_envelope_.find(id);
+                if (it == reach_rho_envelope_.end() || rho_now >= it->second) {
+                    reach_rho_envelope_[id] = rho_now;
+                } else {
+                    it->second = kDecayKeep * it->second + (1.0 - kDecayKeep) * rho_now;
+                }
+            }
+            for (std::size_t ui = 0; ui < units_.size(); ++ui) {
+                units_[ui].updateAdaptiveEdgeLimits(
+                    est_eps, est_rho, cfg_.d_dep_m, cfg_.ref_lambda1, cfg_.track_margin_m,
+                    cfg_.ref_lambda2, cfg_.a_max_mps2, &est_pos);
+            }
         }
 
         const double inv_col_lambda1 = 1.0 / std::max(1.0e-6, cfg_.collision_lambda1);
@@ -846,26 +1238,27 @@ public:
         for (std::size_t ui = 0; ui < units_.size(); ++ui) {
             double v_unit_cap = cfg_.v_axis_mps;
             for (NodeId id : units_[ui].members) {
-                v_unit_cap = std::min(
-                    v_unit_cap,
-                    computeEffectiveNominalSpeedCap(
-                        cfg_.v_axis_mps, est_rho.at(id), cfg_.a_max_mps2, cfg_.dt_s));
+                const double v_id_cap = computeEffectiveNominalSpeedCap(
+                    cfg_.v_axis_mps, est_rho.at(id), cfg_.a_max_mps2, cfg_.dt_s);
+                const double norm_a = cfg_.fully_adaptive
+                    ? std::max(1.0, UnifiedAiUnit::simMatrixNorm(units_[ui].A.at(id)))
+                    : 1.0;
+                v_unit_cap = std::min(v_unit_cap, v_id_cap / norm_a);
             }
-            const Eigen::Vector2d target_g = return_to_nominal_ ? units_[ui].nominal_head : g_goal_[ui];
-            const Eigen::Vector2d d = target_g - g_cur_[ui];
-            const double dnorm = d.norm();
+            const Eigen::Vector2d raw_target_g = return_to_nominal_ ? units_[ui].nominal_head : g_goal_[ui];
+            const Eigen::Vector2d target_g =
+                (cfg_.fully_adaptive && !units_[ui].isFeasibleVirtualTarget(raw_target_g))
+                    ? units_[ui].projectVirtualTarget(raw_target_g)
+                    : raw_target_g;
+            const double dnorm = (target_g - g_cur_[ui]).norm();
             double step_lim = v_unit_cap * cfg_.dt_s;
             if (return_to_nominal_) {
                 const double a_ret = std::max(0.5, cfg_.return_accel_mps2);
                 const double v_g_cap = std::min(v_unit_cap, std::sqrt(2.0 * a_ret * dnorm));
                 step_lim = std::max(0.05, v_g_cap * cfg_.dt_s);
             }
-            Eigen::Vector2d g_next = (dnorm <= step_lim || dnorm <= 1.0e-12)
-                ? target_g
-                : (g_cur_[ui] + d * (step_lim / dnorm)).eval();
-            if (!units_[ui].isFeasibleVirtualTarget(g_next)) {
-                g_next = units_[ui].projectVirtualTarget(g_next);
-            }
+            Eigen::Vector2d g_next = computeAdaptiveVirtualTargetStep(
+                ui, g_cur_[ui], raw_target_g, est_rho, return_to_nominal_);
 
             bool blocked_now = false;
             if (units_.size() > 1 && !return_to_nominal_) {
@@ -919,9 +1312,12 @@ public:
                 inter_unit_blocked_[ui] = blocked_now;
             }
 
-            const Eigen::Vector2d v_g = return_to_nominal_
+            Eigen::Vector2d v_g = return_to_nominal_
                 ? ((g_next - g_cur_[ui]) / cfg_.dt_s).eval()
                 : Eigen::Vector2d::Zero();
+            if (cfg_.fully_adaptive && return_to_nominal_ && v_g.norm() > v_unit_cap) {
+                v_g *= (v_unit_cap / v_g.norm());
+            }
             g_cur_[ui] = g_next;
             cur_lifted[ui] = units_[ui].liftMembers(g_cur_[ui]);
 
@@ -1030,7 +1426,9 @@ private:
         Eigen::Vector2d away = units_[ui].pivot - away_from;
         away.y() = 0.0;
         if (away.norm() <= 1.0e-6) {
-            return units_[ui].nominal_head;
+            return cfg_.fully_adaptive
+                ? units_[ui].projectVirtualTarget(units_[ui].nominal_head)
+                : units_[ui].nominal_head;
         }
         away.normalize();
         const Eigen::Vector2d raw =
@@ -1066,6 +1464,24 @@ private:
 
         // Partition uncertified reachable cells among units (eq:voronoi), preferring
         // cells reachable by unit ui.
+        const double eff_r = std::max(10.0, cfg_.sensor_radius_m - cfg_.delta_res_m);
+        std::vector<std::map<NodeId, double>> unit_member_eff_r;
+        std::vector<double> unit_max_eff_r(units_.size(), eff_r);
+        if (cfg_.fully_adaptive) {
+            unit_member_eff_r.resize(units_.size());
+            for (std::size_t ui = 0; ui < units_.size(); ++ui) {
+                double max_r = 10.0;
+                for (NodeId id : units_[ui].members) {
+                    const double r_id = std::max(
+                        10.0,
+                        cfg_.sensor_radius_m - std::max(cfg_.delta_res_m, est_eps.at(id)));
+                    unit_member_eff_r[ui][id] = r_id;
+                    max_r = std::max(max_r, r_id);
+                }
+                unit_max_eff_r[ui] = max_r;
+            }
+        }
+
         std::vector<std::vector<int>> voronoi_share(units_.size());
         std::vector<std::vector<int>> all_reach_uncert(units_.size());
         for (int idx : uncertified_reachable_indices_) {
@@ -1080,6 +1496,11 @@ private:
             double best_d2 = std::numeric_limits<double>::infinity();
             for (std::size_t ui = 0; ui < units_.size(); ++ui) {
                 if (!unit_reachable_masks_[ui][uidx]) continue;
+                if (cfg_.fully_adaptive &&
+                    (c - units_[ui].pivot).norm() >
+                        units_[ui].r_max_bound_m + unit_max_eff_r[ui] + 1.0e-3) {
+                    continue;
+                }
                 all_reach_uncert[ui].push_back(idx);
                 const double d2 = (units_.size() > 1)
                     ? (c - units_[ui].pivot).squaredNorm()
@@ -1100,13 +1521,17 @@ private:
                 for (int idx : uncertified_reachable_indices_) {
                     const std::size_t uidx = static_cast<std::size_t>(idx);
                     if (!cert_grid.vis[uidx] && unit_reachable_masks_[ui][uidx]) {
+                        if (cfg_.fully_adaptive &&
+                            (cell_centers_[uidx] - units_[ui].pivot).norm() >
+                                units_[ui].r_max_bound_m + unit_max_eff_r[ui] + 1.0e-3) {
+                            continue;
+                        }
                         all_reach_uncert[ui].push_back(idx);
                     }
                 }
             }
         }
 
-        const double eff_r = std::max(10.0, cfg_.sensor_radius_m - cfg_.delta_res_m);
         const double inv_col_lambda1 = 1.0 / std::max(1.0e-6, cfg_.collision_lambda1);
         std::vector<Eigen::Vector2d> planned_g = g_cur_;
         std::vector<std::map<NodeId, Eigen::Vector2d>> planned_lifted(units_.size());
@@ -1165,7 +1590,9 @@ private:
             }
             const Eigen::Vector2d yield_g = (units_.size() > 1)
                 ? computeYieldTarget(ui, mean_other_piv)
-                : g_cur_[ui];
+                : (cfg_.fully_adaptive
+                       ? units_[ui].projectVirtualTarget(g_cur_[ui])
+                       : g_cur_[ui]);
 
             const std::vector<int>* pool = !voronoi_share[ui].empty()
                 ? &voronoi_share[ui]
@@ -1191,24 +1618,78 @@ private:
                 return best_idx;
             };
 
-            int chosen = pick_nearest_in(*pool);
-            if (chosen < 0) chosen = pick_nearest_in(all_reach_uncert[ui]);
-            if (chosen < 0) chosen = pool->front();
-
-            auto solve_goal = [&](int cell_idx) {
+            auto try_solve_goal = [&](int cell_idx) -> std::optional<Eigen::Vector2d> {
                 const Eigen::Vector2d& c = cell_centers_[static_cast<std::size_t>(cell_idx)];
+                if (cfg_.fully_adaptive) {
+                    return units_[ui].bestFeasibleVirtualTargetForCell(
+                        c, g_cur_[ui], unit_max_eff_r[ui], cfg_.preferred_standoff_m,
+                        nullptr, &unit_member_eff_r[ui]);
+                }
                 const auto cand = units_[ui].bestFeasibleVirtualTargetForCell(
                     c, g_cur_[ui], eff_r, cfg_.preferred_standoff_m);
                 return cand.has_value() ? *cand : units_[ui].projectVirtualTarget(c);
             };
 
-            Eigen::Vector2d chosen_g = solve_goal(chosen);
-            if (units_.size() > 1 && !is_goal_path_clear(ui, chosen_g)) {
-                // Conflict-free fallback: probe spatially spread cells in pool (and all_reach_uncert),
-                // preferring non-conflicting cells closest to focus_pos[ui] so units automatically
-                // take turns across shared central corridors without head-on deadlocks.
+            int chosen = pick_nearest_in(*pool);
+            if (chosen < 0) chosen = pick_nearest_in(all_reach_uncert[ui]);
+            if (chosen < 0) chosen = pool->front();
+
+            Eigen::Vector2d chosen_g = yield_g;
+            if (!cfg_.fully_adaptive) {
+                chosen_g = *try_solve_goal(chosen);
+            } else {
+                auto cand = try_solve_goal(chosen);
+                if (cand.has_value()) {
+                    chosen_g = *cand;
+                } else {
+                    int found_cell = -1;
+                    Eigen::Vector2d found_g = yield_g;
+                    double found_d2 = std::numeric_limits<double>::infinity();
+                    auto scan_realtime_reachable = [&](const std::vector<int>& vec) {
+                        if (vec.empty()) return;
+                        const std::size_t max_probes = 32;
+                        const std::size_t stride = std::max<std::size_t>(1, vec.size() / max_probes);
+                        std::vector<int> probes;
+                        probes.reserve(max_probes + 4);
+                        int min_piv_i = vec.front();
+                        double min_piv_d2 =
+                            (cell_centers_[static_cast<std::size_t>(min_piv_i)] - units_[ui].pivot).squaredNorm();
+                        for (std::size_t k = 0; k < vec.size(); ++k) {
+                            const int idx = vec[k];
+                            const double pd2 =
+                                (cell_centers_[static_cast<std::size_t>(idx)] - units_[ui].pivot).squaredNorm();
+                            if (pd2 < min_piv_d2) {
+                                min_piv_d2 = pd2;
+                                min_piv_i = idx;
+                            }
+                            if (k % stride == 0) probes.push_back(idx);
+                        }
+                        probes.push_back(min_piv_i);
+                        for (int idx : probes) {
+                            if (used_cells.count(idx)) continue;
+                            const double d2 =
+                                (cell_centers_[static_cast<std::size_t>(idx)] - focus_pos[ui]).squaredNorm();
+                            if (d2 >= found_d2) continue;
+                            const auto g_opt = try_solve_goal(idx);
+                            if (g_opt.has_value()) {
+                                found_d2 = d2;
+                                found_cell = idx;
+                                found_g = *g_opt;
+                            }
+                        }
+                    };
+                    scan_realtime_reachable(*pool);
+                    if (found_cell < 0 && pool != &all_reach_uncert[ui]) {
+                        scan_realtime_reachable(all_reach_uncert[ui]);
+                    }
+                    chosen = found_cell;
+                    chosen_g = found_g;
+                }
+            }
+
+            if (chosen >= 0 && units_.size() > 1 && !is_goal_path_clear(ui, chosen_g)) {
                 int best_clear_cell = -1;
-                Eigen::Vector2d best_clear_g = units_[ui].nominal_head;
+                Eigen::Vector2d best_clear_g = yield_g;
                 double best_clear_d2 = std::numeric_limits<double>::infinity();
 
                 auto scan_pool_for_clear = [&](const std::vector<int>& vec) {
@@ -1237,11 +1718,12 @@ private:
                         if (used_cells.count(idx)) continue;
                         const double d2 = (cell_centers_[static_cast<std::size_t>(idx)] - focus_pos[ui]).squaredNorm();
                         if (d2 >= best_clear_d2) continue;
-                        const Eigen::Vector2d g_try = solve_goal(idx);
-                        if (is_goal_path_clear(ui, g_try)) {
+                        const auto g_opt = try_solve_goal(idx);
+                        if (!g_opt.has_value()) continue;
+                        if (is_goal_path_clear(ui, *g_opt)) {
                             best_clear_d2 = d2;
                             best_clear_cell = idx;
-                            best_clear_g = g_try;
+                            best_clear_g = *g_opt;
                         }
                     }
                 };
@@ -1424,6 +1906,8 @@ private:
     std::vector<std::vector<bool>> unit_reachable_masks_;
     std::vector<int> any_reachable_indices_;
     std::vector<int> uncertified_reachable_indices_;
+    std::map<NodeId, double> reach_eps_envelope_;
+    std::map<NodeId, double> reach_rho_envelope_;
 };
 
 }  // namespace gf

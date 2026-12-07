@@ -54,6 +54,10 @@ struct RouteBPipelinedConfig {
     double fly_through_pos_tol_m = 15.0;
     double collision_lambda1 = 1.0;
     double collision_lambda2 = 1.0;
+    bool fully_adaptive = false;
+    double reference_lambda1 = 1.0;
+    double reference_lambda2 = 1.0;
+    double v_axis_mps = 25.0;
     double waypoint_pos_tol_m = 4.0;
     double waypoint_speed_tol_mps = 0.8;
     double terminal_pos_tol_m = 3.5;
@@ -199,6 +203,83 @@ inline std::vector<NodeId> activeLegRefs(const RouteBLeg& leg) {
     std::vector<NodeId> refs{leg.parents.first, leg.parents.second};
     if (leg.auxiliary.has_value()) refs.push_back(*leg.auxiliary);
     return refs;
+}
+
+inline double computeVisibilityAwareCruiseSpeedCap(
+    NodeId id,
+    const Eigen::Vector2d& tangent,
+    const std::map<NodeId, Eigen::Vector2d>& est_pos,
+    const std::map<NodeId, double>& est_eps,
+    const std::map<NodeId, double>& est_rho,
+    const std::map<NodeId, Eigen::Vector2d>& beacons,
+    const std::vector<DirectedEdge>& active_topology,
+    const RouteBPipelinedConfig& cfg) {
+    const Eigen::Vector2d& pi = est_pos.at(id);
+    const double ei = est_eps.at(id);
+    const double ri = est_rho.at(id);
+    double min_v_safe = std::numeric_limits<double>::infinity();
+
+    const double col_l1 = std::max(1.0e-6, cfg.collision_lambda1);
+    const double col_l2 = std::max(1.0e-6, cfg.collision_lambda2);
+    auto consider_collision_peer = [&](const Eigen::Vector2d& pj, double ej, double rj, bool is_beacon) {
+        const Eigen::Vector2d dp = pj - pi;
+        const double d = dp.norm();
+        if (d > 500.0 || d <= 1.0e-6) return;
+        const double cos_c = tangent.dot(dp / d);
+        if (cos_c <= 0.05) return;
+        const double eps_sum = ei + ej;
+        const double rho_sum = ri + rj;
+        const double h_lo = d - eps_sum - cfg.d_safe_m;
+        const double sin_arg = std::clamp(eps_sum / std::max(d, 100.0), 0.0, 0.95);
+        const double delta_dir = 2.0 * std::sin(0.5 * std::asin(sin_arg));
+        const double c_share = is_beacon ? 1.0 : 2.0;
+        const double numer =
+            (col_l1 * col_l2 * h_lo - c_share * std::sqrt(2.0) * cfg.a_max_mps2 * delta_dir) /
+                (col_l1 + col_l2) -
+            rho_sum;
+        const double v_safe_col = 0.70 * std::max(0.0, numer) / cos_c;
+        min_v_safe = std::min(min_v_safe, v_safe_col);
+    };
+
+    for (const auto& [other_id, pj] : est_pos) {
+        if (other_id == id) continue;
+        consider_collision_peer(pj, est_eps.at(other_id), est_rho.at(other_id), false);
+    }
+    for (const auto& [bid, pb] : beacons) {
+        (void)bid;
+        consider_collision_peer(pb, 0.0, 0.0, true);
+    }
+
+    const double ref_l1 = std::max(1.0e-6, cfg.reference_lambda1);
+    const double ref_l2 = std::max(1.0e-6, cfg.reference_lambda2);
+    for (const DirectedEdge& e : active_topology) {
+        if (e.owner != id && e.reference != id) continue;
+        const NodeId other = (e.owner == id) ? e.reference : e.owner;
+        const bool is_beacon = (beacons.count(other) != 0);
+        if (!is_beacon && est_pos.count(other) == 0) continue;
+        const Eigen::Vector2d& pp = is_beacon ? beacons.at(other) : est_pos.at(other);
+        const Eigen::Vector2d dp_out = pi - pp;
+        const double d = dp_out.norm();
+        if (d <= 1.0e-6) continue;
+        const double cos_out = tangent.dot(dp_out / d);
+        if (cos_out <= 0.05) continue;
+        const double eps_sum = ei + (is_beacon ? 0.0 : est_eps.at(other));
+        const double rho_sum = ri + (is_beacon ? 0.0 : est_rho.at(other));
+        const double h_lo = cfg.d_dep_m - eps_sum - d;
+        const double sin_arg = std::clamp(eps_sum / std::max(d, 100.0), 0.0, 0.95);
+        const double delta_dir = 2.0 * std::sin(0.5 * std::asin(sin_arg));
+        const double c_share = is_beacon ? 1.0 : 2.0;
+        const double numer =
+            (ref_l1 * ref_l2 * h_lo - c_share * std::sqrt(2.0) * cfg.a_max_mps2 * delta_dir) /
+                (ref_l1 + ref_l2) -
+            rho_sum;
+        const double v_safe_ref = 0.70 * std::max(0.0, numer) / cos_out;
+        min_v_safe = std::min(min_v_safe, v_safe_ref);
+    }
+
+    return std::isfinite(min_v_safe)
+        ? std::max(0.5, min_v_safe)
+        : std::numeric_limits<double>::infinity();
 }
 
 inline std::vector<NodeId> legRefs(const RouteBLeg& leg) {
@@ -410,7 +491,7 @@ public:
             v_eff_by_id[id] = std::min(
                 exec_cfg_.v_cruise_mps,
                 computeEffectiveNominalSpeedCap(
-                    25.0, est_rho[id], exec_cfg_.a_max_mps2, exec_cfg_.dt_s));
+                    exec_cfg_.v_axis_mps, est_rho[id], exec_cfg_.a_max_mps2, exec_cfg_.dt_s));
         }
 
         // Constraint-consistent inter-moving pipeline spacing: adds the pairwise collision
@@ -856,7 +937,7 @@ public:
             auto& ap = plans_.at(nid);
             auto& mv = ap.moves[ap.move_idx];
             const auto& leg = mv.legs[ap.leg_idx];
-            const double v_eff_i = v_eff_by_id.at(nid);
+            double v_eff_i = v_eff_by_id.at(nid);
 
             if (ap.awaiting_mbb_union_finish) {
                 if (exec_cfg_.fly_through_waypoints && ap.leg_idx + 1 < mv.legs.size()) {
@@ -895,6 +976,12 @@ public:
             const double seg_len = (leg.end - leg.start).norm();
             const Eigen::Vector2d tangent =
                 seg_len > 1.0e-9 ? ((leg.end - leg.start) / seg_len).eval() : Eigen::Vector2d(1.0, 0.0);
+            if (exec_cfg_.fully_adaptive) {
+                const double v_vis = route_b_exec_detail::computeVisibilityAwareCruiseSpeedCap(
+                    nid, tangent, est_pos, est_eps, est_rho, source_tri_.beacons,
+                    adapter_.supervisor().topology(), exec_cfg_);
+                v_eff_i = std::min(v_eff_i, v_vis);
+            }
 
             const bool at_end_geom = ap.s_prog >= seg_len - 1.0e-6;
             const bool at_terminal_leg = (ap.leg_idx + 1 == mv.legs.size());
@@ -1116,7 +1203,7 @@ public:
         // Hard HOCBF rows remain 100% unchanged.
         for (NodeId nid : source_tri_.mobile_ids) {
             nominal[nid] = shapeNominalAccelerationForVelocityCap(
-                nominal.at(nid), est_vel.at(nid), 25.0,
+                nominal.at(nid), est_vel.at(nid), exec_cfg_.v_axis_mps,
                 est_rho.at(nid), exec_cfg_.a_max_mps2, exec_cfg_.dt_s);
         }
         last_step_guidance_wall_s_ = std::chrono::duration<double>(
@@ -1338,12 +1425,14 @@ inline RouteBPipelinedRunResult runClosedLoopReconfiguration(
     cfg.collision_distance_m = exec_cfg.d_safe_m;
     cfg.collision_lambda1 = exec_cfg.collision_lambda1;
     cfg.collision_lambda2 = exec_cfg.collision_lambda2;
+    cfg.reference_lambda1 = exec_cfg.reference_lambda1;
+    cfg.reference_lambda2 = exec_cfg.reference_lambda2;
     cfg.reference_distance_m = exec_cfg.d_dep_m;
     cfg.add_reference_distance_m = exec_cfg.d_dep_m - 1.0;
     cfg.reference_uncertainty_m = 0.0;
     cfg.uncertainty_sigma = 3.0;
     cfg.uncertainty_scale_mode = UncertaintyScaleMode::TraceRoot;
-    cfg.axis_velocity_limit_mps = 25.0;
+    cfg.axis_velocity_limit_mps = exec_cfg.v_axis_mps;
     cfg.axis_velocity_cbf_gain = 5.0;
     cfg.estimator_acceleration_variance = 0.25 * 0.25;
     cfg.initial_position_variance_m2 = 0.04;

@@ -2023,14 +2023,41 @@ json runUnifiedAiPilot20261127(
     const std::string& channel_group,
     const std::string& draw_dir = "",
     double draw_dt_s = 0.5,
-    const std::string& estimator_spec = "dekf",
+    const std::string& estimator_spec = "sci_det4d_all",
     bool skip_stay_arm = false,
-    std::size_t required_passes = 0) {
+    std::size_t required_passes = 0,
+    const std::string& formation_geom_spec = "c_smooth",
+    bool fully_adaptive = true,
+    double uwb_dr_override = -1.0,
+    double uwb_sigma0_override = -1.0,
+    unsigned int link_seed = 20261123,
+    bool direct_hocbf_qp = true,
+    double ref_lambda1 = 0.2,
+    double ref_lambda2 = 1.0,
+    double a_max_mps2 = 5.5,
+    double reconfig_accel_override = -1.0,
+    double v_axis_mps = 23.0,
+    bool draw_include_qp = false) {
     gf::UnifiedPilotMissionConfig mcfg;
     mcfg.scenario_name = scenario_name;
     mcfg.channel_group = channel_group;
+    mcfg.formation_geom = gf::parseStaggeredFormationGeom(formation_geom_spec);
+    mcfg.fully_adaptive = fully_adaptive;
+    mcfg.direct_hocbf_qp = direct_hocbf_qp;
+    mcfg.ref_lambda1 = ref_lambda1;
+    mcfg.ref_lambda2 = ref_lambda2;
+    mcfg.a_max_mps2 = a_max_mps2;
+    mcfg.accel_mps2 = (reconfig_accel_override > 0.0)
+        ? reconfig_accel_override
+        : (0.7 * a_max_mps2);
+    mcfg.v_axis_mps = v_axis_mps;
+    if (uwb_dr_override > 0.0) mcfg.uwb_d_r_m = uwb_dr_override;
+    if (uwb_sigma0_override > 0.0) mcfg.uwb_sigma0_m = uwb_sigma0_override;
+    mcfg.link_seed = link_seed;
+    gf::unified_pilot_detail::resolveChannelGroupParameters(mcfg);
     mcfg.draw_output_dir = draw_dir;
     mcfg.draw_sample_interval_s = draw_dt_s;
+    mcfg.draw_include_qp = draw_include_qp;
     mcfg.skip_stay_arm = skip_stay_arm;
     mcfg.required_passes = required_passes;
     if (estimator_spec == "sci_all") {
@@ -2056,12 +2083,22 @@ json runUnifiedAiPilot20261127(
         throw std::invalid_argument("unknown --estimator value: " + estimator_spec);
     }
     json payload = {
-        {"provenance", provenanceHeader("route-b-unified-ai-t0-20261127", json(20261123))},
+        {"provenance", provenanceHeader("route-b-unified-ai-t0-20261127", json(mcfg.link_seed))},
         {"scenario_name", scenario_name},
         {"channel_group", channel_group},
         {"estimator_spec", estimator_spec},
         {"unified_config", {
+            {"formation_geom", gf::staggeredFormationGeomName(mcfg.formation_geom)},
+            {"fully_adaptive", mcfg.fully_adaptive},
+            {"direct_hocbf_qp", mcfg.direct_hocbf_qp},
+            {"ref_lambda1", mcfg.ref_lambda1},
+            {"ref_lambda2", mcfg.ref_lambda2},
+            {"cone_margin_m", mcfg.cone_margin_m},
+            {"track_margin_m", mcfg.track_margin_m},
+            {"uwb_d_r_m", mcfg.uwb_d_r_m},
+            {"uwb_sigma0_m", mcfg.uwb_sigma0_m},
             {"v_axis_mps", mcfg.v_axis_mps},
+            {"a_max_mps2", mcfg.a_max_mps2},
             {"d_pipe_m", mcfg.d_pipe_m},
             {"accel_mps2", mcfg.accel_mps2},
             {"t_settle_s", mcfg.t_settle_s},
@@ -2253,10 +2290,22 @@ int main(int argc, char** argv) {
     std::string channel = "nominal";
     std::string explicit_out;
     std::string draw_dir;
-    std::string estimator_spec = "dekf";
+    std::string estimator_spec = "sci_det4d_all";
     bool skip_stay = false;
     double draw_dt = 0.5;
     std::size_t passes = 0;
+    std::string formation_geom = "c_smooth";
+    bool fully_adaptive = true;
+    double uwb_dr = -1.0;
+    double uwb_sigma0 = -1.0;
+    unsigned int link_seed = 20261123;
+    bool direct_hocbf_qp = true;
+    double ref_lambda1 = 0.2;
+    double ref_lambda2 = 1.0;
+    double a_max_mps2 = 5.5;
+    double reconfig_accel = -1.0;
+    double v_axis_mps = 23.0;
+    bool draw_include_qp = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--output-dir" && i + 1 < argc) {
@@ -2275,12 +2324,40 @@ int main(int argc, char** argv) {
             draw_dir = argv[++i];
         } else if (arg == "--draw-dt" && i + 1 < argc) {
             draw_dt = std::stod(argv[++i]);
+        } else if (arg == "--draw-qp") {
+            draw_include_qp = true;
         } else if (arg == "--estimator" && i + 1 < argc) {
             estimator_spec = argv[++i];
-        } else if (arg == "--skip-stay") {
+        } else if (arg == "--skip-stay" || arg == "--skip-stay-arm") {
             skip_stay = true;
-        } else if (arg == "--passes" && i + 1 < argc) {
+        } else if ((arg == "--passes" || arg == "--required-passes") && i + 1 < argc) {
             passes = static_cast<std::size_t>(std::stoul(argv[++i]));
+        } else if (arg == "--formation-geom" && i + 1 < argc) {
+            formation_geom = argv[++i];
+        } else if (arg == "--fully-adaptive") {
+            fully_adaptive = true;
+        } else if (arg == "--no-fully-adaptive") {
+            fully_adaptive = false;
+        } else if (arg == "--uwb-dr" && i + 1 < argc) {
+            uwb_dr = std::stod(argv[++i]);
+        } else if (arg == "--uwb-sigma0" && i + 1 < argc) {
+            uwb_sigma0 = std::stod(argv[++i]);
+        } else if (arg == "--link-seed" && i + 1 < argc) {
+            link_seed = static_cast<unsigned int>(std::stoul(argv[++i]));
+        } else if (arg == "--direct-hocbf-qp") {
+            direct_hocbf_qp = true;
+        } else if (arg == "--no-direct-hocbf-qp") {
+            direct_hocbf_qp = false;
+        } else if (arg == "--ref-lambda1" && i + 1 < argc) {
+            ref_lambda1 = std::stod(argv[++i]);
+        } else if (arg == "--ref-lambda2" && i + 1 < argc) {
+            ref_lambda2 = std::stod(argv[++i]);
+        } else if (arg == "--a-max" && i + 1 < argc) {
+            a_max_mps2 = std::stod(argv[++i]);
+        } else if (arg == "--reconfig-accel" && i + 1 < argc) {
+            reconfig_accel = std::stod(argv[++i]);
+        } else if (arg == "--v-axis" && i + 1 < argc) {
+            v_axis_mps = std::stod(argv[++i]);
         }
     }
 
@@ -2346,7 +2423,10 @@ int main(int argc, char** argv) {
         writeJsonFile(
             target_path,
             runUnifiedAiPilot20261127(
-                scenario, channel, draw_dir, draw_dt, estimator_spec, skip_stay, passes));
+                scenario, channel, draw_dir, draw_dt, estimator_spec, skip_stay, passes,
+                formation_geom, fully_adaptive, uwb_dr, uwb_sigma0, link_seed,
+                direct_hocbf_qp, ref_lambda1, ref_lambda2,
+                a_max_mps2, reconfig_accel, v_axis_mps, draw_include_qp));
     }
     if (mode == "probe1_sci_reconfig_20261127") {
         const std::filesystem::path target_path = explicit_out.empty()

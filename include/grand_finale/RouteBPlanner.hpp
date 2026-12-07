@@ -515,6 +515,30 @@ inline RouteBTriangulation relabelTriangulation(
 
 }  // namespace route_b_planner_detail
 
+enum class StaggeredFormationGeom {
+    SmoothC,
+    ClassicA,
+};
+
+inline StaggeredFormationGeom parseStaggeredFormationGeom(const std::string& spec) {
+    if (spec == "c_smooth" || spec == "C_smooth" || spec == "C_SMOOTH" ||
+        spec == "smooth_c" || spec == "SmoothC" || spec == "smooth") {
+        return StaggeredFormationGeom::SmoothC;
+    }
+    if (spec == "a" || spec == "A" || spec == "classic_a") {
+        return StaggeredFormationGeom::ClassicA;
+    }
+    throw std::invalid_argument("unknown StaggeredFormationGeom: " + spec);
+}
+
+inline std::string staggeredFormationGeomName(StaggeredFormationGeom geom) {
+    switch (geom) {
+        case StaggeredFormationGeom::SmoothC: return "c_smooth";
+        case StaggeredFormationGeom::ClassicA: return "a";
+    }
+    return "c_smooth";
+}
+
 inline RouteBTriangulation buildStaggeredTriangulation(
     const std::vector<double>& beacon_xs,
     const std::vector<std::vector<NodeId>>& units,
@@ -523,10 +547,22 @@ inline RouteBTriangulation buildStaggeredTriangulation(
     double h_b_m = 100.0,
     double h_c_m = 140.0,
     double berth_spacing_m = 60.0,
-    const std::vector<bool>& mirror_units = {}) {
+    const std::vector<bool>& mirror_units = {},
+    StaggeredFormationGeom geom = StaggeredFormationGeom::ClassicA) {
     if (beacon_xs.size() < 2 || units.size() + 1 != beacon_xs.size()) {
         throw std::invalid_argument("invalid staggered triangulation beacon/unit count");
     }
+    auto is_strictly_acute = [](
+        const Eigen::Vector2d& a,
+        const Eigen::Vector2d& b,
+        const Eigen::Vector2d& c) {
+        const double ab2 = (b - a).squaredNorm();
+        const double bc2 = (c - b).squaredNorm();
+        const double ca2 = (a - c).squaredNorm();
+        return (ab2 + bc2 > ca2 + 1.0e-6) &&
+               (bc2 + ca2 > ab2 + 1.0e-6) &&
+               (ca2 + ab2 > bc2 + 1.0e-6);
+    };
     RouteBTriangulation tri;
     tri.h_b_m = h_b_m;
     tri.h_c_m = h_c_m;
@@ -538,24 +574,52 @@ inline RouteBTriangulation buildStaggeredTriangulation(
     }
     for (std::size_t r = 0; r < units.size(); ++r) {
         const double span = beacon_xs[r + 1] - beacon_xs[r];
-        if (!(span > 0.0 && h1 > 0.5 * span && dy > 0.0 && h1 * dy < 0.25 * span * span)) {
-            throw std::invalid_argument("staggered triangulation violates acute conditions");
+        if (geom == StaggeredFormationGeom::ClassicA) {
+            if (!(span > 0.0 && h1 > 0.5 * span && dy > 0.0 && h1 * dy < 0.25 * span * span)) {
+                throw std::invalid_argument("staggered triangulation violates acute conditions");
+            }
+        } else if (!(span > 0.0)) {
+            throw std::invalid_argument("staggered triangulation requires positive beacon span");
         }
         const bool mirror = (r < mirror_units.size() && mirror_units[r]);
         std::vector<NodeId> chain = mirror
             ? std::vector<NodeId>{tri.beacon_ids[r + 1], tri.beacon_ids[r]}
             : std::vector<NodeId>{tri.beacon_ids[r], tri.beacon_ids[r + 1]};
         for (NodeId nid : units[r]) chain.push_back(nid);
+        const double scale = span / 400.0;
         for (std::size_t j = 1; j <= units[r].size(); ++j) {
             const NodeId nid = units[r][j - 1];
-            const double even_x = mirror ? beacon_xs[r] : beacon_xs[r + 1];
-            const double x = (j % 2 == 1) ? (beacon_xs[r] + 0.5 * span) : even_x;
-            const double y = h1 + static_cast<double>(j - 1) * dy;
+            double x = 0.0;
+            double y = 0.0;
+            if (geom == StaggeredFormationGeom::ClassicA) {
+                const double even_x = mirror ? beacon_xs[r] : beacon_xs[r + 1];
+                x = (j % 2 == 1) ? (beacon_xs[r] + 0.5 * span) : even_x;
+                y = h1 + static_cast<double>(j - 1) * dy;
+            } else {
+                // Smooth closed-form acute staggered geometry on 400 m reference span.
+                constexpr double w_inf = 380.0;
+                constexpr double h1_s = 225.0;
+                constexpr double dy_s = 165.0;
+                constexpr double r_decay = 0.25;
+                constexpr double c_y = 0.32;
+                const double sgn = mirror ? -1.0 : 1.0;
+                const double rj = std::pow(r_decay, static_cast<double>(j - 1));
+                const double alt = (j % 2 == 0) ? 1.0 : -1.0;
+                const double dx400 = 200.0 + sgn * alt * (0.5 * w_inf) * (1.0 - rj);
+                const double y400 =
+                    h1_s + dy_s * (static_cast<double>(j - 1) - c_y * (1.0 - rj) / (1.0 - r_decay));
+                x = beacon_xs[r] + dx400 * scale;
+                y = y400 * scale;
+            }
             tri.mobile_ids.push_back(nid);
             tri.positions[nid] = {x, y};
             const std::pair<NodeId, NodeId> ps{chain[j - 1], chain[j]};
             tri.parents[nid] = ps;
             const std::array<NodeId, 3> face{chain[j - 1], chain[j], nid};
+            if (geom == StaggeredFormationGeom::SmoothC &&
+                !is_strictly_acute(tri.coord(face[0]), tri.coord(face[1]), tri.coord(face[2]))) {
+                throw std::invalid_argument("staggered triangulation face violates strict acuteness");
+            }
             tri.faces.push_back(face);
             tri.support_face[nid] = face;
             if (j == 1) tri.root_faces.push_back(face);

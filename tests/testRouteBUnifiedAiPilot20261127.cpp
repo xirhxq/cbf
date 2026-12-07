@@ -343,7 +343,8 @@ TEST_CASE("Smooth trapezoidal ReturnToNominal with velocity feedforward cuts set
 
 TEST_CASE("Regime2ImmediateT0 and pilot_super_belt_14_k7 10km2 reachability and K=7 transfer") {
     const auto small_spec = gf::buildUnifiedPilotScenarioSpec("pilot_small_belt_14_k7");
-    const auto super_spec = gf::buildUnifiedPilotScenarioSpec("pilot_super_belt_14_k7");
+    const auto super_spec = gf::buildUnifiedPilotScenarioSpec(
+        "pilot_super_belt_14_k7", gf::StaggeredFormationGeom::ClassicA);
     CHECK(small_spec.trigger_mode == gf::UnifiedPilotTriggerMode::Regime2ImmediateT0);
     CHECK(super_spec.trigger_mode == gf::UnifiedPilotTriggerMode::Regime2ImmediateT0);
 

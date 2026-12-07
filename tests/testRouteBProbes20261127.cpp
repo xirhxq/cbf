@@ -256,7 +256,8 @@ TEST_CASE("GrandFinaleSwarmAdapter supports EstimatorMode::LocalSecondOrderSci w
 }
 
 TEST_CASE("pilot_wide_4x4_16_k4 satisfies 1x16->4x4 K=4 transfer and exact 1.0 Ai reachability") {
-    const auto spec = gf::buildUnifiedPilotScenarioSpec("pilot_wide_4x4_16_k4");
+    const auto spec = gf::buildUnifiedPilotScenarioSpec(
+        "pilot_wide_4x4_16_k4", gf::StaggeredFormationGeom::ClassicA);
     CHECK(spec.trigger_mode == gf::UnifiedPilotTriggerMode::Regime2ImmediateT0);
     CHECK(spec.max_mission_s == doctest::Approx(1500.0));
     CHECK(spec.initial_tri.mobile_ids.size() == 16);
@@ -586,7 +587,8 @@ TEST_CASE("Phase 2D: skip_legacy_swarm_ground_truth_grid is opt-in and bit-exact
 }
 
 TEST_CASE("Phase 3A: pilot_parallel_2x12_to_6x4 satisfies N=24 K=8 transfer and exact 1.0 reachability") {
-    const auto spec = gf::buildUnifiedPilotScenarioSpec("pilot_parallel_2x12_to_6x4");
+    const auto spec = gf::buildUnifiedPilotScenarioSpec(
+        "pilot_parallel_2x12_to_6x4", gf::StaggeredFormationGeom::ClassicA);
     CHECK(spec.trigger_mode == gf::UnifiedPilotTriggerMode::Regime2ImmediateT0);
     CHECK(spec.required_passes == 1);
     CHECK(spec.initial_tri.mobile_ids.size() == 24);
