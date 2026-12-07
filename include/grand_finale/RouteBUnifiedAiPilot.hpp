@@ -177,15 +177,15 @@ inline UnifiedPilotScenarioSpec buildUnifiedPilotScenarioSpec(
     if (name == "pilot_super_belt_14_k7") {
         UnifiedPilotScenarioSpec s;
         s.name = name;
-        s.description = "~10.2 km2 Regime-2 supercritical wide coastal belt (14 -> 7+7, K=7 retained, t=0 decision)";
+        s.description = "~8.93 km2 Regime-2 supercritical wide coastal belt (14 -> 7+7, K=7 retained, t=0 decision)";
         s.trigger_mode = UnifiedPilotTriggerMode::Regime2ImmediateT0;
         s.causal_rate_window_s = 0.0;
         s.max_mission_s = 2800.0;
         s.n_units_src = 1.0;
         s.n_units_dst = 2.0;
         s.vertices = {
-            {-1250.0, 220.0}, {2350.0, 220.0}, {4550.0, 1500.0}, {4000.0, 2150.0},
-            {3200.0, 2480.0}, {600.0, 2480.0}, {-500.0, 1950.0}, {-1150.0, 1100.0}};
+            {-1250.0, 220.0}, {2350.0, 220.0}, {4310.0, 1330.0}, {3760.0, 1880.0},
+            {2960.0, 2260.0}, {600.0, 2260.0}, {-500.0, 1950.0}, {-1150.0, 1100.0}};
         s.initial_tri = buildStaggeredTriangulation(
             b8, {{}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, {}, {}, {}, {}, {}},
             h1, dy, 100.0, 140.0, 60.0, {}, geom);
