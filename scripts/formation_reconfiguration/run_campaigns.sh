@@ -34,6 +34,7 @@ CORE_TEST_TARGETS=(
   testRouteBSpeedAndMergeTrial20261127
   testRouteBUnifiedAiPilot20261127
   testRouteBProbes20261127
+  testRouteBSmoothCAndAdaptive20261206
 )
 
 EXTENDED_TEST_TARGETS=(

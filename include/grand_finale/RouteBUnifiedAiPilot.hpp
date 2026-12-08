@@ -57,12 +57,12 @@ struct UnifiedPilotMissionConfig {
     double cell_size_m = 10.0;
     double dt_s = 0.1;
     // Unified physical-aligned parameters across all scenarios
-    double v_axis_mps = 25.0;
+    double v_axis_mps = 23.0;
     double d_pipe_m = 60.0;
-    double accel_mps2 = 2.8;
+    double accel_mps2 = 3.85;
     double t_settle_s = 1.0;
     double d_clear_m = 32.0;
-    double a_max_mps2 = 4.0;
+    double a_max_mps2 = 5.5;
     double max_yaw_rate_radps = 1.0;
     double kp = 0.8;
     double kd = 1.8;
@@ -74,6 +74,13 @@ struct UnifiedPilotMissionConfig {
     double d_safe_m = 10.0;
     double d_dep_m = 850.0;
     double d_plan_m = 780.0;
+    StaggeredFormationGeom formation_geom = StaggeredFormationGeom::SmoothC;
+    bool fully_adaptive = true;
+    bool direct_hocbf_qp = true;
+    double ref_lambda1 = 0.2;
+    double ref_lambda2 = 1.0;
+    double cone_margin_m = 25.0;
+    double track_margin_m = 12.0;
     double focus_distance_m = 400.0;
     double sensor_radius_m = 400.0;
     double delta_res_m = 40.0;
@@ -87,15 +94,16 @@ struct UnifiedPilotMissionConfig {
     double uwb_sigma0_m = 0.5;
     double uwb_d_max_m = 1200.0;
     unsigned int link_seed = 20261123;
-    EstimatorMode estimator_mode = EstimatorMode::InterimMasterDekf;
+    EstimatorMode estimator_mode = EstimatorMode::LocalSecondOrderSci;
     bool sci_use_active_dag_only = false;
-    SciObjective sci_objective = SciObjective::PositionTrace2D;
+    SciObjective sci_objective = SciObjective::Determinant4D;
     bool skip_stay_arm = false;
     bool skip_legacy_swarm_ground_truth_grid = true;
     std::size_t required_passes = 0;  // 0 = use scenario spec default
     double curve_sample_interval_s = 10.0;
     std::string draw_output_dir;
     double draw_sample_interval_s = 0.5;
+    bool draw_include_qp = false;
 };
 
 struct UnifiedPilotComparison {
@@ -138,7 +146,9 @@ struct UnifiedAiSmokeResult {
     std::size_t axis_speed_violations = 0;
 };
 
-inline UnifiedPilotScenarioSpec buildUnifiedPilotScenarioSpec(const std::string& name) {
+inline UnifiedPilotScenarioSpec buildUnifiedPilotScenarioSpec(
+    const std::string& name,
+    StaggeredFormationGeom geom = StaggeredFormationGeom::SmoothC) {
     const std::vector<double> b6 = {0.0, 400.0, 800.0, 1200.0, 1600.0, 2000.0};
     const std::vector<double> b8 = {0.0, 400.0, 800.0, 1200.0, 1600.0, 2000.0, 2400.0, 2800.0};
     const std::vector<double> b4 = {0.0, 400.0, 800.0, 1200.0};
@@ -157,31 +167,31 @@ inline UnifiedPilotScenarioSpec buildUnifiedPilotScenarioSpec(const std::string&
         s.vertices = {{-250.0, 220.0}, {2250.0, 220.0}, {2000.0, 1800.0}, {0.0, 1800.0}};
         s.initial_tri = buildStaggeredTriangulation(
             b6, {{}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, {}, {}, {}},
-            h1, dy, 100.0, 140.0, 60.0);
+            h1, dy, 100.0, 140.0, 60.0, {}, geom);
         s.target_tri = buildStaggeredTriangulation(
             b6, {{}, {1, 2, 3, 4, 5, 6, 7}, {}, {8, 9, 10, 11, 12, 13, 14}, {}},
-            h1, dy, 100.0, 140.0, 60.0, {false, false, false, true, false});
+            h1, dy, 100.0, 140.0, 60.0, {false, false, false, true, false}, geom);
         s.use_direct_matched = true;
         return s;
     }
     if (name == "pilot_super_belt_14_k7") {
         UnifiedPilotScenarioSpec s;
         s.name = name;
-        s.description = "~10.2 km2 Regime-2 supercritical wide coastal belt (14 -> 7+7, K=7 retained, t=0 decision)";
+        s.description = "~8.93 km2 Regime-2 supercritical wide coastal belt (14 -> 7+7, K=7 retained, t=0 decision)";
         s.trigger_mode = UnifiedPilotTriggerMode::Regime2ImmediateT0;
         s.causal_rate_window_s = 0.0;
         s.max_mission_s = 2800.0;
         s.n_units_src = 1.0;
         s.n_units_dst = 2.0;
         s.vertices = {
-            {-1250.0, 220.0}, {2350.0, 220.0}, {4550.0, 1500.0}, {4000.0, 2150.0},
-            {3200.0, 2480.0}, {600.0, 2480.0}, {-500.0, 1950.0}, {-1150.0, 1100.0}};
+            {-1250.0, 220.0}, {2350.0, 220.0}, {4310.0, 1330.0}, {3760.0, 1880.0},
+            {2960.0, 2260.0}, {600.0, 2260.0}, {-500.0, 1950.0}, {-1150.0, 1100.0}};
         s.initial_tri = buildStaggeredTriangulation(
             b8, {{}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, {}, {}, {}, {}, {}},
-            h1, dy, 100.0, 140.0, 60.0);
+            h1, dy, 100.0, 140.0, 60.0, {}, geom);
         s.target_tri = buildStaggeredTriangulation(
             b8, {{}, {1, 2, 3, 4, 5, 6, 7}, {}, {}, {}, {8, 9, 10, 11, 12, 13, 14}, {}},
-            h1, dy, 100.0, 140.0, 60.0);
+            h1, dy, 100.0, 140.0, 60.0, {}, geom);
         s.use_direct_matched = true;
         return s;
     }
@@ -199,10 +209,10 @@ inline UnifiedPilotScenarioSpec buildUnifiedPilotScenarioSpec(const std::string&
             {2050.0, 2480.0}, {-50.0, 2480.0}, {-800.0, 1500.0}};
         s.initial_tri = buildStaggeredTriangulation(
             b6, {{}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, {}, {}, {}},
-            h1, dy, 100.0, 140.0, 60.0);
+            h1, dy, 100.0, 140.0, 60.0, {}, geom);
         s.target_tri = buildStaggeredTriangulation(
             b6, {{}, {1, 2, 3, 4, 5, 6, 7}, {}, {8, 9, 10, 11, 12, 13, 14}, {}},
-            h1, dy, 100.0, 140.0, 60.0, {false, false, false, true, false});
+            h1, dy, 100.0, 140.0, 60.0, {false, false, false, true, false}, geom);
         s.use_direct_matched = true;
         return s;
     }
@@ -220,10 +230,10 @@ inline UnifiedPilotScenarioSpec buildUnifiedPilotScenarioSpec(const std::string&
             {2200.0, 2450.0}, {-200.0, 2450.0}, {-1000.0, 1550.0}};
         s.initial_tri = buildStaggeredTriangulation(
             b6, {{}, {}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, {}, {}},
-            h1, dy, 100.0, 140.0, 60.0);
+            h1, dy, 100.0, 140.0, 60.0, {}, geom);
         s.target_tri = buildStaggeredTriangulation(
             b6, {{1, 2, 3, 4, 5, 6, 7}, {}, {}, {}, {8, 9, 10, 11, 12, 13, 14}},
-            h1, dy, 100.0, 140.0, 60.0, {false, false, false, false, true});
+            h1, dy, 100.0, 140.0, 60.0, {false, false, false, false, true}, geom);
         s.use_direct_matched = true;
         return s;
     }
@@ -239,10 +249,10 @@ inline UnifiedPilotScenarioSpec buildUnifiedPilotScenarioSpec(const std::string&
         s.vertices = {{-200.0, 200.0}, {1400.0, 200.0}, {1200.0, 3900.0}, {0.0, 3900.0}};
         s.initial_tri = buildStaggeredTriangulation(
             b4, {{1, 2, 3, 4, 5, 6, 7}, {}, {8, 9, 10, 11, 12, 13, 14}},
-            h1, dy, 100.0, 140.0, 60.0, {true, false, false});
+            h1, dy, 100.0, 140.0, 60.0, {true, false, false}, geom);
         s.target_tri = buildStaggeredTriangulation(
             b4, {{}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, {}},
-            h1, dy, 100.0, 140.0, 60.0);
+            h1, dy, 100.0, 140.0, 60.0, {}, geom);
         s.use_direct_matched = true;
         return s;
     }
@@ -272,12 +282,12 @@ inline UnifiedPilotScenarioSpec buildUnifiedPilotScenarioSpec(const std::string&
             b12,
             {{}, {}, {}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
              {}, {}, {}, {}, {}, {}, {}},
-            h1, dy, 100.0, 140.0, 60.0, mirror_src);
+            h1, dy, 100.0, 140.0, 60.0, mirror_src, geom);
         s.target_tri = buildStaggeredTriangulation(
             b12,
             {{5, 6, 7, 8}, {}, {}, {1, 2, 3, 4}, {}, {},
              {9, 10, 11, 12}, {}, {13, 14, 15, 16}, {}, {}},
-            h1, dy, 100.0, 140.0, 60.0, mirror_dst);
+            h1, dy, 100.0, 140.0, 60.0, mirror_dst, geom);
         s.use_direct_matched = true;
         return s;
     }
@@ -308,12 +318,12 @@ inline UnifiedPilotScenarioSpec buildUnifiedPilotScenarioSpec(const std::string&
             {{}, {}, {}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12},
              {}, {}, {}, {}, {}, {}, {}, {},
              {13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24}, {}, {}, {}},
-            h1, dy, 100.0, 140.0, 60.0, mirror_src);
+            h1, dy, 100.0, 140.0, 60.0, mirror_src, geom);
         s.target_tri = buildStaggeredTriangulation(
             b17,
             {{5, 7, 9, 11}, {}, {}, {1, 2, 3, 4}, {}, {}, {6, 8, 10, 12}, {}, {},
              {17, 19, 21, 23}, {}, {}, {13, 14, 15, 16}, {}, {}, {18, 20, 22, 24}},
-            h1, dy, 100.0, 140.0, 60.0, mirror_dst);
+            h1, dy, 100.0, 140.0, 60.0, mirror_dst, geom);
         s.use_direct_matched = true;
         return s;
     }
@@ -384,6 +394,9 @@ inline void buildPilotAdapterSetup(
     out_acfg.collision_distance_m = mcfg.d_safe_m;
     out_acfg.collision_lambda1 = mcfg.collision_lambda1;
     out_acfg.collision_lambda2 = mcfg.collision_lambda2;
+    out_acfg.reference_lambda1 = mcfg.ref_lambda1;
+    out_acfg.reference_lambda2 = mcfg.ref_lambda2;
+    out_acfg.direct_hocbf_qp = mcfg.direct_hocbf_qp;
     out_acfg.reference_distance_m = mcfg.d_dep_m;
     out_acfg.add_reference_distance_m = mcfg.d_dep_m - 1.0;
     out_acfg.reference_uncertainty_m = 0.0;
@@ -414,6 +427,18 @@ inline void buildPilotAdapterSetup(
     out_acfg.maximum_yaw_rate_radps = mcfg.max_yaw_rate_radps;
 }
 
+inline void resolveChannelGroupParameters(UnifiedPilotMissionConfig& mcfg) {
+    if (mcfg.channel_group == "degraded") {
+        mcfg.uwb_d_r_m = 600.0;
+        mcfg.uwb_sigma0_m = 1.0;
+    } else if (mcfg.channel_group == "custom") {
+        // Preserve caller-supplied uwb_d_r_m and uwb_sigma0_m verbatim.
+    } else {
+        mcfg.uwb_d_r_m = 850.0;
+        mcfg.uwb_sigma0_m = 0.5;
+    }
+}
+
 inline UnifiedAiSearchConfig toSearchConfig(const UnifiedPilotMissionConfig& mcfg) {
     UnifiedAiSearchConfig scfg;
     scfg.v_axis_mps = mcfg.v_axis_mps;
@@ -431,6 +456,12 @@ inline UnifiedAiSearchConfig toSearchConfig(const UnifiedPilotMissionConfig& mcf
     scfg.d_sep_min_m = mcfg.d_sep_min_m;
     scfg.d_pipe_m = mcfg.d_pipe_m;
     scfg.collision_lambda1 = mcfg.collision_lambda1;
+    scfg.fully_adaptive = mcfg.fully_adaptive;
+    scfg.d_dep_m = mcfg.d_dep_m;
+    scfg.ref_lambda1 = mcfg.ref_lambda1;
+    scfg.ref_lambda2 = mcfg.ref_lambda2;
+    scfg.cone_margin_m = mcfg.cone_margin_m;
+    scfg.track_margin_m = mcfg.track_margin_m;
     return scfg;
 }
 
@@ -509,15 +540,36 @@ inline std::string formatStepAbortDiagnostic(
     }
 
     std::ostringstream oss;
-    oss << step.reason
-        << " | owner=" << worst_owner << " gamma=" << worst_gamma << " g_reason=" << worst_reason
-        << " | min_col_h=" << step.minimum_collision_h << " psi1=" << step.minimum_collision_psi1
+    oss << step.reason;
+    if (!step.failure_detail.empty()) {
+        oss << " (" << step.failure_detail << ")";
+    }
+    if (!step.gamma_feedback.empty()) {
+        oss << " | owner=" << worst_owner << " gamma=" << worst_gamma << " g_reason=" << worst_reason;
+    } else {
+        oss << " | gamma_feedback=bypassed";
+    }
+    oss << " | min_col_h=" << step.minimum_collision_h << " psi1=" << step.minimum_collision_psi1
         << " | min_ref_h=" << step.minimum_reference_h << " psi1=" << step.minimum_reference_psi1
         << " | closest=(" << ci << "," << cj << ") d=" << min_pair_d
         << " v_close=" << c_vclose << " |vi|=" << c_vi << " |vj|=" << c_vj
         << " | max_ref=(" << ref_parent << "->" << ref_owner << ") d=" << max_ref_d << " v_out=" << ref_vout
         << " | vmax_id=" << vmax_id << " |v|=" << max_v << " v_axis=" << max_axis;
     return oss.str();
+}
+
+inline std::string canonicalHardRowKindName(CanonicalHardRowKind kind) {
+    switch (kind) {
+        case CanonicalHardRowKind::ReferenceDistance: return "ReferenceDistance";
+        case CanonicalHardRowKind::Collision: return "Collision";
+        case CanonicalHardRowKind::Workspace: return "Workspace";
+        case CanonicalHardRowKind::SpeedLimit: return "SpeedLimit";
+        case CanonicalHardRowKind::PlantSpeedAppliedControl: return "PlantSpeedAppliedControl";
+        case CanonicalHardRowKind::AxisVelocityLimit: return "AxisVelocityLimit";
+        case CanonicalHardRowKind::InputBox: return "InputBox";
+        case CanonicalHardRowKind::Auxiliary: return "Auxiliary";
+    }
+    return "Auxiliary";
 }
 
 class DrawFrameworkRecorder {
@@ -563,13 +615,18 @@ public:
     void observeFrame(
         double runtime_s,
         const Swarm& swarm,
-        const GrandFinaleSwarmAdapter& adapter) {
-        if (!states_.empty() &&
-            std::abs(states_.back().at("runtime").get<double>() - runtime_s) <= 1.0e-9) {
+        const GrandFinaleSwarmAdapter& adapter,
+        bool is_abort_frame = false) {
+        const bool same_runtime_as_last =
+            !states_.empty() &&
+            std::abs(states_.back().at("runtime").get<double>() - runtime_s) <= 1.0e-9;
+        if (same_runtime_as_last && !is_abort_frame) {
             return;
         }
         const GridWorld& cert = adapter.coverage().certifiedGrid();
-        json updates = json::array();
+        json updates = (same_runtime_as_last && states_.back().contains("update"))
+            ? states_.back().at("update")
+            : json::array();
         for (int ix = 0; ix < x_num_; ++ix) {
             for (int iy = 0; iy < y_num_; ++iy) {
                 const std::size_t uidx = static_cast<std::size_t>(cert.getIndex(ix, iy));
@@ -603,11 +660,12 @@ public:
             y_min_ = std::min(y_min_, pt.y);
             y_max_ = std::max(y_max_, pt.y);
 
-            const std::size_t eidx = est_idx_by_id.at(static_cast<NodeId>(rid));
+            const NodeId id = static_cast<NodeId>(rid);
+            const std::size_t eidx = est_idx_by_id.at(id);
             const Eigen::Matrix2d cov =
                 snap.estimate.covariance.block<2, 2>(4 * static_cast<Eigen::Index>(eidx),
                                                      4 * static_cast<Eigen::Index>(eidx));
-            robots_json.push_back({
+            json rob_j = {
                 {"id", rid},
                 {"state", {{"x", pt.x}, {"y", pt.y}, {"yawRad", yaw}}},
                 {"position_covariance", {
@@ -615,7 +673,20 @@ public:
                     {"cov_xy", cov(0, 1)},
                     {"cov_yy", cov(1, 1)},
                 }},
-            });
+            };
+            if (mcfg_.draw_include_qp) {
+                const Eigen::Vector2d vel_est =
+                    snap.estimate.mean.segment<2>(4 * static_cast<Eigen::Index>(eidx) + 2);
+                const double eps_m = detail::positionScaleRadius(
+                    snap.estimate, id, 3.0, UncertaintyScaleMode::TraceRoot);
+                const double rho_mps = detail::velocityScaleRadius(
+                    snap.estimate, id, 3.0, UncertaintyScaleMode::TraceRoot);
+                rob_j["vx"] = vel_est.x();
+                rob_j["vy"] = vel_est.y();
+                rob_j["eps_m"] = eps_m;
+                rob_j["rho_mps"] = rho_mps;
+            }
+            robots_json.push_back(std::move(rob_j));
         }
 
         std::map<NodeId, std::vector<NodeId>> mobile_refs;
@@ -644,12 +715,71 @@ public:
             });
         }
 
-        states_.push_back({
+        json frame_j = {
             {"runtime", runtime_s},
             {"robots", std::move(robots_json)},
             {"covariance_formation", std::move(cov_form)},
             {"update", std::move(updates)},
-        });
+        };
+        if (mcfg_.draw_include_qp) {
+            frame_j["is_abort_frame"] = is_abort_frame;
+            json qp_rows_j = json::object();
+            json qp_gamma_j = json::object();
+            std::vector<CanonicalHardRow> hard_rows;
+            bool rows_ok = true;
+            try {
+                hard_rows = adapter.currentCanonicalHardRows();
+            } catch (...) {
+                rows_ok = false;
+            }
+            auto finite_or_null = [](double v) -> json {
+                return std::isfinite(v) ? json(v) : json(nullptr);
+            };
+            for (const auto& [rid, _] : ordered_robots) {
+                (void)_;
+                const NodeId owner = static_cast<NodeId>(rid);
+                const std::string key = std::to_string(owner);
+                json owner_rows = json::array();
+                if (rows_ok) {
+                    for (const auto& r : hard_rows) {
+                        if (r.owner != owner || r.kind == CanonicalHardRowKind::InputBox) {
+                            continue;
+                        }
+                        owner_rows.push_back({
+                            {"id", r.id},
+                            {"kind", canonicalHardRowKindName(r.kind)},
+                            {"ax", r.control_coefficient.x()},
+                            {"ay", r.control_coefficient.y()},
+                            {"c", r.constant},
+                            {"h", finite_or_null(r.barrier_h)},
+                            {"psi1", finite_or_null(r.barrier_psi1)},
+                            {"rho_v", finite_or_null(r.velocity_uncertainty_reserve_mps)},
+                        });
+                    }
+                    const auto g = solveCanonicalGammaStar(
+                        hard_rows, owner, mcfg_.a_max_mps2);
+                    qp_gamma_j[key] = {
+                        {"gamma", finite_or_null(g.gamma)},
+                        {"ux", finite_or_null(g.accelX)},
+                        {"uy", finite_or_null(g.accelY)},
+                    };
+                } else {
+                    qp_gamma_j[key] = {
+                        {"gamma", nullptr},
+                        {"ux", nullptr},
+                        {"uy", nullptr},
+                    };
+                }
+                qp_rows_j[key] = std::move(owner_rows);
+            }
+            frame_j["qp_rows"] = std::move(qp_rows_j);
+            frame_j["qp_gamma"] = std::move(qp_gamma_j);
+        }
+        if (same_runtime_as_last) {
+            states_.back() = std::move(frame_j);
+        } else {
+            states_.push_back(std::move(frame_j));
+        }
     }
 
     void writeToFile(const std::filesystem::path& path, double total_time_s) const {
@@ -712,6 +842,13 @@ public:
             }},
             {"state", std::move(out_states)},
         };
+        if (mcfg_.draw_include_qp) {
+            doc["qp_meta"] = {
+                {"a_max_mps2", mcfg_.a_max_mps2},
+                {"v_axis_mps", mcfg_.v_axis_mps},
+                {"inequality_convention", "ax * ux + ay * uy + c >= 0"},
+            };
+        }
         std::ofstream os(path);
         os << doc.dump() << '\n';
     }
@@ -947,13 +1084,7 @@ inline UnifiedAiSmokeResult runUnifiedAiSearchAndReturnSmoke(
 inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
     UnifiedPilotMissionConfig mcfg,
     const UnifiedPilotScenarioSpec& spec) {
-    if (mcfg.channel_group == "degraded") {
-        mcfg.uwb_d_r_m = 600.0;
-        mcfg.uwb_sigma0_m = 1.0;
-    } else {
-        mcfg.uwb_d_r_m = 850.0;
-        mcfg.uwb_sigma0_m = 0.5;
-    }
+    unified_pilot_detail::resolveChannelGroupParameters(mcfg);
     const std::size_t req_passes = (mcfg.required_passes > 0)
         ? mcfg.required_passes
         : std::max<std::size_t>(1, spec.required_passes);
@@ -988,15 +1119,18 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
     out.valid_cells = adapter_prefix.coverage().truthGrid().validCount;
     out.area_m2 = static_cast<double>(out.valid_cells) * mcfg.cell_size_m * mcfg.cell_size_m;
     out.required_passes = req_passes;
+    const double reach_d_m = mcfg.fully_adaptive
+        ? std::max(mcfg.d_sep_min_m + 10.0, mcfg.d_dep_m - mcfg.cone_margin_m)
+        : mcfg.d_plan_m;
     out.src_ai_reachable_frac = computeExactAiMultiFormationReachableFraction(
         {&spec.initial_tri}, spec.vertices, mcfg.sensor_radius_m, mcfg.delta_res_m,
-        mcfg.d_plan_m, mcfg.y_min_m, mcfg.d_sep_min_m, mcfg.cell_size_m);
+        reach_d_m, mcfg.y_min_m, mcfg.d_sep_min_m, mcfg.cell_size_m);
     out.dst_ai_reachable_frac = computeExactAiMultiFormationReachableFraction(
         {&spec.target_tri}, spec.vertices, mcfg.sensor_radius_m, mcfg.delta_res_m,
-        mcfg.d_plan_m, mcfg.y_min_m, mcfg.d_sep_min_m, mcfg.cell_size_m);
+        reach_d_m, mcfg.y_min_m, mcfg.d_sep_min_m, mcfg.cell_size_m);
     out.union_ai_reachable_frac = computeExactAiMultiFormationReachableFraction(
         {&spec.initial_tri, &spec.target_tri}, spec.vertices, mcfg.sensor_radius_m, mcfg.delta_res_m,
-        mcfg.d_plan_m, mcfg.y_min_m, mcfg.d_sep_min_m, mcfg.cell_size_m);
+        reach_d_m, mcfg.y_min_m, mcfg.d_sep_min_m, mcfg.cell_size_m);
 
     UnifiedAiSearchPolicy prefix_policy(spec.initial_tri, scfg);
     prefix_policy.preinitializeGrid(adapter_prefix.coverage().certifiedGrid());
@@ -1055,10 +1189,27 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
                 break;
             }
         } else {
-            if (prefix_policy.remainingReachableUncertifiedCount(
-                    adapter_prefix.coverage().certifiedGrid(),
-                    adapter_prefix.coverage().certifiedCoveredCount()) == 0 ||
-                adapter_prefix.coverage().reachedCertifiedT100()) {
+            bool trigger_fork = adapter_prefix.coverage().reachedCertifiedT100();
+            if (!trigger_fork) {
+                if (mcfg.fully_adaptive) {
+                    if (prefix_t_s >= 10.0 - 1.0e-9) {
+                        const auto rt = prefix_policy.evaluateRealtimeReachability(
+                            adapter_prefix.coverage().certifiedGrid(),
+                            adapter_prefix.runtimeSnapshot().estimate,
+                            adapter_prefix.coverage().certifiedCoveredCount());
+                        const bool stall_with_unreachable =
+                            (prefix_t_s >= 40.0 - 1.0e-9 &&
+                             (prefix_t_s - prefix_last_progress_t_s) >= 35.0 - 1.0e-9 &&
+                             rt.unreachable_uncertified > 0);
+                        trigger_fork = (rt.reachable_uncertified == 0 || stall_with_unreachable);
+                    }
+                } else {
+                    trigger_fork = (prefix_policy.remainingReachableUncertifiedCount(
+                                        adapter_prefix.coverage().certifiedGrid(),
+                                        adapter_prefix.coverage().certifiedCoveredCount()) == 0);
+                }
+            }
+            if (trigger_fork) {
                 fork_ticks = tick;
                 break;
             }
@@ -1079,7 +1230,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
             fork_ticks = tick + 1;
             prefix_t_s = static_cast<double>(tick + 1) * mcfg.dt_s;
             if (prefix_draw.has_value()) {
-                prefix_draw->observeFrame(prefix_t_s, swarm_prefix, adapter_prefix);
+                prefix_draw->observeFrame(prefix_t_s, swarm_prefix, adapter_prefix, /*is_abort_frame=*/true);
             }
             break;
         }
@@ -1122,7 +1273,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
                    (prefix_t_s - prefix_last_progress_t_s) >= search_stall_limit_s - 1.0e-9) {
             prefix_abort = "search_stalled_no_progress";
             if (prefix_draw.has_value()) {
-                prefix_draw->observeFrame(prefix_t_s, swarm_prefix, adapter_prefix);
+                prefix_draw->observeFrame(prefix_t_s, swarm_prefix, adapter_prefix, /*is_abort_frame=*/true);
             }
             break;
         }
@@ -1281,7 +1432,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
                         unified_pilot_detail::formatStepAbortDiagnostic(step, swarm_stay, spec.initial_tri);
                     out.stay.final_time_s = t_s;
                     if (stay_draw.has_value()) {
-                        stay_draw->observeFrame(t_s, swarm_stay, adapter_stay);
+                        stay_draw->observeFrame(t_s, swarm_stay, adapter_stay, /*is_abort_frame=*/true);
                     }
                     break;
                 }
@@ -1300,7 +1451,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
                 stay_timing_col.observeTick(step, guid_wall_s, sim_tick_s);
                 if (out.stay.reached_t100) {
                     if (stay_draw.has_value()) {
-                        stay_draw->observeFrame(t_s, swarm_stay, adapter_stay);
+                        stay_draw->observeFrame(t_s, swarm_stay, adapter_stay, /*is_abort_frame=*/true);
                     }
                     if (out.stay.coverage_curve.empty() ||
                         std::abs(out.stay.coverage_curve.back().time_s - t_s) > 1.0e-9) {
@@ -1427,6 +1578,10 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
         pipe_cfg.relaxed_same_dir_funnel = mcfg.relaxed_same_dir_funnel;
         pipe_cfg.collision_lambda1 = mcfg.collision_lambda1;
         pipe_cfg.collision_lambda2 = mcfg.collision_lambda2;
+        pipe_cfg.fully_adaptive = mcfg.fully_adaptive;
+        pipe_cfg.reference_lambda1 = mcfg.ref_lambda1;
+        pipe_cfg.reference_lambda2 = mcfg.ref_lambda2;
+        pipe_cfg.v_axis_mps = mcfg.v_axis_mps;
         pipe_cfg.d_safe_m = mcfg.d_safe_m;
         pipe_cfg.d_dep_m = mcfg.d_dep_m;
         pipe_cfg.d_pipe_m = mcfg.d_pipe_m;
@@ -1512,6 +1667,9 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
                     if (!step.advanced) {
                         out.switch_arm.status_reason = "entry_aborted:" +
                             unified_pilot_detail::formatStepAbortDiagnostic(step, swarm_sw, spec.initial_tri);
+                        if (sw_draw.has_value()) {
+                            sw_draw->observeFrame(t_s, swarm_sw, adapter_sw, /*is_abort_frame=*/true);
+                        }
                         break;
                     }
                     sw_est_samples_s.push_back(step.estimator_wall_s);
@@ -1551,6 +1709,9 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
                     reconfig_speed_col.observe(swarm_sw);
                     if (pipe_session->finished() && !pipe_session->completed()) {
                         out.switch_arm.status_reason = "reconfig_failed:" + pipe_session->reason();
+                        if (sw_draw.has_value()) {
+                            sw_draw->observeFrame(t_s, swarm_sw, adapter_sw, /*is_abort_frame=*/true);
+                        }
                         break;
                     }
                     if (sw_draw.has_value() && (((tick + 1) % draw_every == 0) || done)) {
@@ -1617,6 +1778,9 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
                     if (!step.advanced) {
                         out.switch_arm.status_reason = "post_sweep_aborted:" +
                             unified_pilot_detail::formatStepAbortDiagnostic(step, swarm_sw, resolved_target);
+                        if (sw_draw.has_value()) {
+                            sw_draw->observeFrame(t_s, swarm_sw, adapter_sw, /*is_abort_frame=*/true);
+                        }
                         break;
                     }
                     sw_est_samples_s.push_back(step.estimator_wall_s);
@@ -1759,7 +1923,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
 }
 
 inline UnifiedPilotComparison runUnifiedAiPilotMission(UnifiedPilotMissionConfig mcfg) {
-    const auto spec = buildUnifiedPilotScenarioSpec(mcfg.scenario_name);
+    const auto spec = buildUnifiedPilotScenarioSpec(mcfg.scenario_name, mcfg.formation_geom);
     return runUnifiedAiPilotMissionWithSpec(std::move(mcfg), spec);
 }
 

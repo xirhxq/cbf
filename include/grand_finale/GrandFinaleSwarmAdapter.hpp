@@ -309,6 +309,9 @@ struct GrandFinaleSwarmAdapterConfig {
         std::numeric_limits<double>::quiet_NaN();
     double collision_lambda1 = 1.0;
     double collision_lambda2 = 1.0;
+    double reference_lambda1 = 1.0;
+    double reference_lambda2 = 1.0;
+    bool direct_hocbf_qp = false;
     double residual_tolerance = 1.0e-7;
     double qp_oracle_tolerance = 1.0e-5;
     BoundaryPolicyConfig boundary;
@@ -634,6 +637,10 @@ public:
             config_.collision_lambda1 <= 0.0 ||
             !std::isfinite(config_.collision_lambda2) ||
             config_.collision_lambda2 <= 0.0 ||
+            !std::isfinite(config_.reference_lambda1) ||
+            config_.reference_lambda1 <= 0.0 ||
+            !std::isfinite(config_.reference_lambda2) ||
+            config_.reference_lambda2 <= 0.0 ||
             !std::isfinite(config_.workspace_alpha1_gain) ||
             config_.workspace_alpha1_gain<=0.0 ||
             !std::isfinite(config_.workspace_alpha2_gain) ||
@@ -814,96 +821,115 @@ public:
                     task_nominal[owner]=selected.selected_nominal;
             }
         }
-        const CanonicalGammaFeedbackConfig feedback_config{
-            config_.acceleration_half_box,
-            config_.gamma_feedback_homotopy_segments,
-            config_.gamma_feedback_selection,
-            config_.predictive_gamma_tau_mps2,
-            config_.gamma_feedback_tolerance,
-            config_.tau_margin_gate_enabled,
-            1.0,
-            config_.tau_family_predict?&limiting_family_memory_:nullptr,
-            config_.tau_analytic_first_order,
-            config_.nominal_throttle_enabled,
-            config_.throttle_gamma_th_mps2,
-            config_.throttle_gamma_floor_mps2,
-            config_.nominal_speed_saturation_mps,
-            config_.throttle_v2_enabled,
-            config_.throttle_v2_endpoint_family};
-        if (config_.tau_family_predict)
-            limiting_family_memory_.clear();
-        CanonicalGammaFeedbackEvaluationContext feedback_context;
-        const auto feedback_batch=evaluateCanonicalGammaFeedbackBatch(
-            snapshot,task_nominal,feedback_config,config_.dt_s,
-            config_.estimator_acceleration_variance,
-            [&](const JointEstimateSnapshot& value) {
-                return hardRowRequest(value,supervisor_.topology());
-            },feedback_context);
-        throttle_telemetry_active=feedback_batch.throttle_active;
-        throttle_telemetry_s=feedback_batch.throttle_s;
-        throttle_telemetry_min_gamma=feedback_batch.throttle_min_gamma;
-        throttle_telemetry_owner=feedback_batch.throttle_limiting_owner;
-        throttle_telemetry_v2_active=feedback_batch.throttle_v2_active;
-        throttle_telemetry_v2_endpoint_s=
-            feedback_batch.throttle_v2_endpoint_s;
-        throttle_telemetry_v2_endpoint_signal=
-            feedback_batch.throttle_v2_endpoint_signal;
-        if (config_.tau_family_predict)
-            for (const auto& [owner,selection]:feedback_batch.selections)
-                if (!selection.dominant_row.empty())
-                    limiting_family_memory_[owner]=task11bRowFamilyBase(
-                        selection.dominant_row);
-        metrics.gamma_policy_work=feedback_batch.work;
-        metrics.compute_profile.merge(feedback_batch.compute_profile);
-        if (!feedback_batch.valid) {
-            std::ostringstream detail_os;
-            for (NodeId owner : mobile_ids_) {
-                if (feedback_batch.stages.count(owner) != 0) continue;
-                const auto cur = solveCanonicalGammaStar(
-                    feedback_batch.current_rows, owner, config_.acceleration_half_box);
-                detail_os << "failed_owner=" << owner << " gamma=" << cur.gamma
-                          << " u_mm=(" << cur.accelX << "," << cur.accelY << ")";
-                const Eigen::Vector2d u_mm(cur.accelX, cur.accelY);
-                for (const auto& r : feedback_batch.current_rows) {
-                    if (r.owner != owner) continue;
-                    const double m = r.margin(u_mm);
-                    if (m <= cur.gamma + 0.5) {
-                        detail_os << " [row=" << r.id << " m=" << m
-                                  << " h=" << r.barrier_h << " psi1=" << r.barrier_psi1
-                                  << " rho_v=" << r.velocity_uncertainty_reserve_mps << "]";
-                    }
-                }
-                break;
+        std::vector<CanonicalHardRow> direct_rows;
+        std::optional<CanonicalGammaFeedbackBatchResult> feedback_batch_holder;
+        const std::vector<CanonicalHardRow>* rows_ptr = nullptr;
+        const std::map<NodeId, Eigen::Vector2d>* selected_nominal_ptr = nullptr;
+        if (config_.direct_hocbf_qp) {
+            try {
+                direct_rows = buildCanonicalHardRows(
+                    hardRowRequest(snapshot, supervisor_.topology()));
+            } catch (...) {
+                metrics.reason = "snapshot_robust_hard_row_invalid";
+                return metrics;
             }
-            metrics.failure_detail = detail_os.str();
-            metrics.reason=feedback_batch.reason==
-                    "current_canonical_row_rebuild_failed"
-                ? "snapshot_robust_hard_row_invalid"
-                : feedback_batch.reason;
-            return metrics;
+            rows_ptr = &direct_rows;
+            selected_nominal_ptr = &task_nominal;
+        } else {
+            const CanonicalGammaFeedbackConfig feedback_config{
+                config_.acceleration_half_box,
+                config_.gamma_feedback_homotopy_segments,
+                config_.gamma_feedback_selection,
+                config_.predictive_gamma_tau_mps2,
+                config_.gamma_feedback_tolerance,
+                config_.tau_margin_gate_enabled,
+                1.0,
+                config_.tau_family_predict?&limiting_family_memory_:nullptr,
+                config_.tau_analytic_first_order,
+                config_.nominal_throttle_enabled,
+                config_.throttle_gamma_th_mps2,
+                config_.throttle_gamma_floor_mps2,
+                config_.nominal_speed_saturation_mps,
+                config_.throttle_v2_enabled,
+                config_.throttle_v2_endpoint_family};
+            if (config_.tau_family_predict)
+                limiting_family_memory_.clear();
+            CanonicalGammaFeedbackEvaluationContext feedback_context;
+            auto feedback_batch=evaluateCanonicalGammaFeedbackBatch(
+                snapshot,task_nominal,feedback_config,config_.dt_s,
+                config_.estimator_acceleration_variance,
+                [&](const JointEstimateSnapshot& value) {
+                    return hardRowRequest(value,supervisor_.topology());
+                },feedback_context);
+            throttle_telemetry_active=feedback_batch.throttle_active;
+            throttle_telemetry_s=feedback_batch.throttle_s;
+            throttle_telemetry_min_gamma=feedback_batch.throttle_min_gamma;
+            throttle_telemetry_owner=feedback_batch.throttle_limiting_owner;
+            throttle_telemetry_v2_active=feedback_batch.throttle_v2_active;
+            throttle_telemetry_v2_endpoint_s=
+                feedback_batch.throttle_v2_endpoint_s;
+            throttle_telemetry_v2_endpoint_signal=
+                feedback_batch.throttle_v2_endpoint_signal;
+            if (config_.tau_family_predict)
+                for (const auto& [owner,selection]:feedback_batch.selections)
+                    if (!selection.dominant_row.empty())
+                        limiting_family_memory_[owner]=task11bRowFamilyBase(
+                            selection.dominant_row);
+            metrics.gamma_policy_work=feedback_batch.work;
+            metrics.compute_profile.merge(feedback_batch.compute_profile);
+            if (!feedback_batch.valid) {
+                std::ostringstream detail_os;
+                for (NodeId owner : mobile_ids_) {
+                    if (feedback_batch.stages.count(owner) != 0) continue;
+                    const auto cur = solveCanonicalGammaStar(
+                        feedback_batch.current_rows, owner, config_.acceleration_half_box);
+                    detail_os << "failed_owner=" << owner << " gamma=" << cur.gamma
+                              << " u_mm=(" << cur.accelX << "," << cur.accelY << ")";
+                    const Eigen::Vector2d u_mm(cur.accelX, cur.accelY);
+                    for (const auto& r : feedback_batch.current_rows) {
+                        if (r.owner != owner) continue;
+                        const double m = r.margin(u_mm);
+                        if (m <= cur.gamma + 0.5) {
+                            detail_os << " [row=" << r.id << " m=" << m
+                                      << " h=" << r.barrier_h << " psi1=" << r.barrier_psi1
+                                      << " rho_v=" << r.velocity_uncertainty_reserve_mps << "]";
+                        }
+                    }
+                    break;
+                }
+                metrics.failure_detail = detail_os.str();
+                metrics.reason=feedback_batch.reason==
+                        "current_canonical_row_rebuild_failed"
+                    ? "snapshot_robust_hard_row_invalid"
+                    : feedback_batch.reason;
+                return metrics;
+            }
+            for (NodeId owner : mobile_ids_) {
+                const auto& stage=feedback_batch.stages.at(owner);
+                const auto& selected=feedback_batch.selections.at(owner);
+                metrics.gamma_feedback.emplace(owner,
+                    GrandFinaleGammaFeedbackDiagnostic{
+                        stage.current_gamma,
+                        selected.nominal_predicted_gamma,
+                        selected.maximum_margin_candidate_predicted_gamma,
+                        selected.selected_predicted_gamma,
+                        selected.controllable_predicted_gamma_range,
+                        stage.task_projection,
+                        stage.maximum_margin_control,
+                        selected.selected_control,
+                        selected.intervened,
+                        selected.selected_candidate_index,
+                        selected.tau_attainment_valid,
+                        selected.tau_attained,
+                        selected.dominant_row,
+                        selected.fallback_reason});
+            }
+            feedback_batch_holder.emplace(std::move(feedback_batch));
+            rows_ptr = &feedback_batch_holder->current_rows;
+            selected_nominal_ptr = &feedback_batch_holder->selected_controls;
         }
-        const auto& rows=feedback_batch.current_rows;
-        const auto& selected_nominal=feedback_batch.selected_controls;
-        for (NodeId owner : mobile_ids_) {
-            const auto& stage=feedback_batch.stages.at(owner);
-            const auto& selected=feedback_batch.selections.at(owner);
-            metrics.gamma_feedback.emplace(owner,
-                GrandFinaleGammaFeedbackDiagnostic{
-                    stage.current_gamma,
-                    selected.nominal_predicted_gamma,
-                    selected.maximum_margin_candidate_predicted_gamma,
-                    selected.selected_predicted_gamma,
-                    selected.controllable_predicted_gamma_range,
-                    stage.task_projection,
-                    stage.maximum_margin_control,
-                    selected.selected_control,
-                    selected.intervened,
-                    selected.selected_candidate_index,
-                    selected.tau_attainment_valid,
-                    selected.tau_attained,
-                    selected.dominant_row,
-                    selected.fallback_reason});
-        }
+        const auto& rows = *rows_ptr;
+        const auto& selected_nominal = *selected_nominal_ptr;
         std::map<int, Eigen::Vector2d> applied;
 
         const auto build_controls = [&]()
@@ -947,7 +973,45 @@ public:
                     if (!controlMayBeApplied(
                             result, snapshot_version,
                             supervisor_.topologyVersion(), supervisor_.mode())) {
-                        metrics.reason = result.failure_reason;
+                        if (config_.direct_hocbf_qp) {
+                            metrics.reason = "qp_infeasible:" + result.failure_reason;
+                            std::ostringstream detail_os;
+                            const auto cur = solveCanonicalGammaStar(
+                                rows, owner, config_.acceleration_half_box);
+                            detail_os << "failed_owner=" << owner
+                                      << " qp_reason=" << result.failure_reason
+                                      << " gamma=" << cur.gamma
+                                      << " u_mm=(" << cur.accelX << "," << cur.accelY << ")";
+                            const Eigen::Vector2d u_ref =
+                                (cur.valid && std::isfinite(cur.accelX) && std::isfinite(cur.accelY))
+                                    ? Eigen::Vector2d(cur.accelX, cur.accelY)
+                                    : selected_nominal.at(owner);
+                            const double thresh = (cur.valid && std::isfinite(cur.gamma))
+                                ? (cur.gamma + 0.5)
+                                : 0.5;
+                            std::vector<std::pair<double, const CanonicalHardRow*>> tight;
+                            for (const auto& r : rows) {
+                                if (r.owner != owner) continue;
+                                tight.push_back({r.margin(u_ref), &r});
+                            }
+                            std::sort(
+                                tight.begin(), tight.end(),
+                                [](const auto& a, const auto& b) { return a.first < b.first; });
+                            std::size_t shown = 0;
+                            for (const auto& [m, rp] : tight) {
+                                if (m <= thresh || shown < 3) {
+                                    detail_os << " [row=" << rp->id << " m=" << m
+                                              << " h=" << rp->barrier_h
+                                              << " psi1=" << rp->barrier_psi1
+                                              << " rho_v=" << rp->velocity_uncertainty_reserve_mps
+                                              << "]";
+                                    if (++shown >= 6) break;
+                                }
+                            }
+                            metrics.failure_detail = detail_os.str();
+                        } else {
+                            metrics.reason = result.failure_reason;
+                        }
                         return std::nullopt;
                     }
                     if (result.exact_oracle_error >
@@ -1864,6 +1928,9 @@ public:
         return buildCanonicalHardRows(hardRowRequest(
             reconstructEstimateForAudit(), topology));
     }
+    std::vector<CanonicalHardRow> currentCanonicalHardRows() const {
+        return currentSnapshotHardRows(supervisor_.topology());
+    }
     CanonicalHardRowRequest currentSnapshotHardRowRequest(
         const std::vector<DirectedEdge>& topology) const {
         return hardRowRequest(reconstructEstimateForAudit(),topology);
@@ -2146,7 +2213,7 @@ private:
             PairwiseSecondOrderBarrierKind::CommunicationUpper,
             config_.reference_distance_m,
             config_.reference_uncertainty_m,
-            1.0, 1.0, 1.0, 0.0};
+            1.0, config_.reference_lambda1, config_.reference_lambda2, 0.0};
         request.collision_spec = {
             PairwiseSecondOrderBarrierKind::CollisionLower,
             config_.collision_distance_m,

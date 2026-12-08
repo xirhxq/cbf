@@ -28,7 +28,7 @@ COVERAGE_SCENARIOS = (
     "parallel_2x12_6x4_p1",
     "parallel_2x12_6x4_p3",
 )
-SNAPSHOT_TIMES = (0, 30, 75, 150, 250, 450, 600, 760, 800, 850, 930, 1022.3)
+SNAPSHOT_TIMES = (0, 30, 75, 130, 250, 450, 600, 730, 780, 810, 860, 960.8)
 
 
 def read_json(path: Path):
@@ -96,7 +96,7 @@ def plot_coverage(sim_dir: Path, out_dir: Path):
             )
         ax.set_ylim(0, 106)
         if name == "deep_offshore":
-            ax.set_xlim(0, 1080)
+            ax.set_xlim(0, 1020)
             ax.xaxis.set_major_locator(MaxNLocator(5, integer=True))
         elif name == "parallel_2x12_6x4_p1":
             ax.set_xlim(0, 600)

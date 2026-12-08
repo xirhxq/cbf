@@ -37,10 +37,10 @@ Optional external QP/LP backends (`ENABLE_GUROBI`, `ENABLE_OSQP`, `ENABLE_HIGHS`
 `scripts/formation_reconfiguration/run_campaigns.sh` configures the pure-PIQP Release build and executes the core unit and closed-loop verification suites:
 
 ```sh
-# Core pure-PIQP unit & closed-loop regression suite (19 targets)
+# Core pure-PIQP unit & closed-loop regression suite (20 targets)
 ./scripts/formation_reconfiguration/run_campaigns.sh tests
 
-# Extended regression suite including legacy comparative suites (28 targets)
+# Extended regression suite including legacy comparative suites (29 targets)
 ./scripts/formation_reconfiguration/run_campaigns.sh tests_full
 ```
 
@@ -59,7 +59,7 @@ cmake --build build -j8 --target \
 
 ## Reproduce Paper Simulations
 
-The default `paper` mode reproduces all 5 paired 1-hop 4D SCI confirmatory scenarios (Keep vs. Change formation, nominal channel, $R = 400\text{ m}$, $v_{\text{axis}} = 25\text{ m/s}$) plus the 6-sUAV direct-merge transfer into `outputs/sim/`:
+The default `paper` mode reproduces all 5 paired 1-hop 4D SCI confirmatory scenarios (Keep vs. Change formation, nominal channel, $R = 400\text{ m}$, $v_{\text{axis}} = 25\text{ m/s}$; degraded channel selectable via `--channel degraded`) plus the 6-sUAV direct-merge transfer into `outputs/sim/`:
 
 ```sh
 # Reproduce all 5 SCI paired missions + 6-sUAV direct-merge run
