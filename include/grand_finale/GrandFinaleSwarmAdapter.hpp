@@ -312,6 +312,7 @@ struct GrandFinaleSwarmAdapterConfig {
     double reference_lambda1 = 1.0;
     double reference_lambda2 = 1.0;
     bool direct_hocbf_qp = false;
+    bool allow_emergency_fallback = false;
     double residual_tolerance = 1.0e-7;
     double qp_oracle_tolerance = 1.0e-5;
     BoundaryPolicyConfig boundary;
@@ -390,6 +391,10 @@ struct GrandFinaleSwarmStep {
     double minimum_reference_psi1=std::numeric_limits<double>::infinity();
     double minimum_reference_residual=
         std::numeric_limits<double>::infinity();
+    double step_min_gamma_star = std::numeric_limits<double>::infinity();
+    std::vector<double> per_uav_gamma_star;
+    std::size_t step_gamma_negative_count = 0;
+    std::size_t step_emergency_fallback_count = 0;
     std::size_t certified_control_count = 0;
     std::size_t updated_truth_cells = 0;
     std::size_t outside_observer_new_truth_cells = 0;
@@ -932,6 +937,39 @@ public:
         const auto& selected_nominal = *selected_nominal_ptr;
         std::map<int, Eigen::Vector2d> applied;
 
+        // Evaluate gamma_i* telemetry OUTSIDE QP timing in direct HOCBF-QP mode
+        // using 100% lossless exact interval pruning over U_a = [-a_max, a_max]^2.
+        if (config_.direct_hocbf_qp) {
+            const double a_box = config_.acceleration_half_box;
+            metrics.per_uav_gamma_star.reserve(mobile_ids_.size());
+            for (NodeId owner : mobile_ids_) {
+                double min_upper = std::numeric_limits<double>::infinity();
+                for (const auto& r : rows) {
+                    if (r.owner != owner || !r.participates_in_gamma) continue;
+                    const double rad = a_box * (std::abs(r.control_coefficient.x()) + std::abs(r.control_coefficient.y()));
+                    min_upper = std::min(min_upper, r.constant + rad);
+                }
+                std::vector<CanonicalHardRow> pruned;
+                pruned.reserve(16);
+                for (const auto& r : rows) {
+                    if (r.owner != owner || !r.participates_in_gamma) continue;
+                    const double rad = a_box * (std::abs(r.control_coefficient.x()) + std::abs(r.control_coefficient.y()));
+                    if (r.constant - rad <= min_upper + 1.0e-9) {
+                        pruned.push_back(r);
+                    }
+                }
+                const auto g = solveCanonicalGammaStar(pruned, owner, a_box);
+                if (g.valid && std::isfinite(g.gamma)) {
+                    metrics.per_uav_gamma_star.push_back(g.gamma);
+                    metrics.step_min_gamma_star = std::min(
+                        metrics.step_min_gamma_star, g.gamma);
+                    if (g.gamma < 0.0) {
+                        ++metrics.step_gamma_negative_count;
+                    }
+                }
+            }
+        }
+
         const auto build_controls = [&]()
             -> std::optional<Swarm::CertifiedControlBatch> {
                 for (NodeId owner : mobile_ids_) {
@@ -973,6 +1011,17 @@ public:
                     if (!controlMayBeApplied(
                             result, snapshot_version,
                             supervisor_.topologyVersion(), supervisor_.mode())) {
+                        if (config_.direct_hocbf_qp &&
+                            result.failure_reason == "hard_polytope_empty" &&
+                            config_.allow_emergency_fallback) {
+                            const auto cur = solveCanonicalGammaStar(
+                                rows, owner, config_.acceleration_half_box);
+                            if (cur.valid && std::isfinite(cur.accelX) && std::isfinite(cur.accelY)) {
+                                applied[static_cast<int>(owner)] = Eigen::Vector2d(cur.accelX, cur.accelY);
+                                ++metrics.step_emergency_fallback_count;
+                                continue;
+                            }
+                        }
                         if (config_.direct_hocbf_qp) {
                             metrics.reason = "qp_infeasible:" + result.failure_reason;
                             std::ostringstream detail_os;

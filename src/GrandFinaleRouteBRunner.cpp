@@ -246,9 +246,19 @@ json missionArmToJson(const gf::RouteBMissionArmResult& arm) {
         {"static_parent_violations", arm.static_parent_violations},
         {"dag_violations", arm.dag_violations},
         {"total_mbb_swaps", arm.total_mbb_swaps},
+        {"max_concurrent_moving", arm.max_concurrent_moving},
         {"estimator_wall_mean_ms", arm.estimator_wall_mean_ms},
         {"estimator_wall_p99_ms", arm.estimator_wall_p99_ms},
         {"estimator_wall_samples", arm.estimator_wall_samples},
+        {"gamma_telemetry", {
+            {"min_gamma_star_mps2", std::isfinite(arm.min_gamma_star_mps2) ? json(arm.min_gamma_star_mps2) : json(nullptr)},
+            {"p05_gamma_star_mps2", std::isfinite(arm.p05_gamma_star_mps2) ? json(arm.p05_gamma_star_mps2) : json(nullptr)},
+            {"median_gamma_star_mps2", std::isfinite(arm.median_gamma_star_mps2) ? json(arm.median_gamma_star_mps2) : json(nullptr)},
+            {"gamma_star_samples", arm.gamma_star_samples},
+            {"gamma_negative_samples", arm.gamma_negative_samples},
+            {"emergency_fallback_count", arm.emergency_fallback_count},
+            {"first_negative_gamma_time_s", arm.first_negative_gamma_time_s.has_value() ? json(*arm.first_negative_gamma_time_s) : json(nullptr)},
+        }},
         {"onboard_timing_and_comm", onboardTimingAndCommToJson(arm.onboard_timing_and_comm)},
         {"audit", auditToJson(arm.audit)},
         {"coverage_curve", curve},
@@ -2037,13 +2047,21 @@ json runUnifiedAiPilot20261127(
     double a_max_mps2 = 5.5,
     double reconfig_accel_override = -1.0,
     double v_axis_mps = 23.0,
-    bool draw_include_qp = false) {
+    bool draw_include_qp = false,
+    bool disable_adaptive_deff = false,
+    bool allow_emergency_fallback = false,
+    bool serial_reconfig = false,
+    double max_mission_override_s = 0.0) {
     gf::UnifiedPilotMissionConfig mcfg;
     mcfg.scenario_name = scenario_name;
     mcfg.channel_group = channel_group;
     mcfg.formation_geom = gf::parseStaggeredFormationGeom(formation_geom_spec);
     mcfg.fully_adaptive = fully_adaptive;
     mcfg.direct_hocbf_qp = direct_hocbf_qp;
+    mcfg.disable_adaptive_deff = disable_adaptive_deff;
+    mcfg.allow_emergency_fallback = allow_emergency_fallback;
+    mcfg.serial_reconfig = serial_reconfig;
+    mcfg.max_mission_override_s = max_mission_override_s;
     mcfg.ref_lambda1 = ref_lambda1;
     mcfg.ref_lambda2 = ref_lambda2;
     mcfg.a_max_mps2 = a_max_mps2;
@@ -2091,6 +2109,11 @@ json runUnifiedAiPilot20261127(
             {"formation_geom", gf::staggeredFormationGeomName(mcfg.formation_geom)},
             {"fully_adaptive", mcfg.fully_adaptive},
             {"direct_hocbf_qp", mcfg.direct_hocbf_qp},
+            {"disable_adaptive_deff", mcfg.disable_adaptive_deff},
+            {"allow_emergency_fallback", mcfg.allow_emergency_fallback},
+            {"serial_reconfig", mcfg.serial_reconfig},
+            {"max_mission_override_s", mcfg.max_mission_override_s},
+            {"ref_hocbf_form", "normalized_squared_distance"},
             {"ref_lambda1", mcfg.ref_lambda1},
             {"ref_lambda2", mcfg.ref_lambda2},
             {"cone_margin_m", mcfg.cone_margin_m},
@@ -2306,6 +2329,10 @@ int main(int argc, char** argv) {
     double reconfig_accel = -1.0;
     double v_axis_mps = 23.0;
     bool draw_include_qp = false;
+    bool disable_adaptive_deff = false;
+    bool allow_emergency_fallback = false;
+    bool serial_reconfig = false;
+    double max_mission_override_s = 0.0;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--output-dir" && i + 1 < argc) {
@@ -2358,6 +2385,14 @@ int main(int argc, char** argv) {
             reconfig_accel = std::stod(argv[++i]);
         } else if (arg == "--v-axis" && i + 1 < argc) {
             v_axis_mps = std::stod(argv[++i]);
+        } else if (arg == "--no-adaptive-deff") {
+            disable_adaptive_deff = true;
+        } else if (arg == "--allow-emergency-fallback") {
+            allow_emergency_fallback = true;
+        } else if (arg == "--serial-reconfig") {
+            serial_reconfig = true;
+        } else if (arg == "--max-mission-s" && i + 1 < argc) {
+            max_mission_override_s = std::stod(argv[++i]);
         }
     }
 
@@ -2426,7 +2461,9 @@ int main(int argc, char** argv) {
                 scenario, channel, draw_dir, draw_dt, estimator_spec, skip_stay, passes,
                 formation_geom, fully_adaptive, uwb_dr, uwb_sigma0, link_seed,
                 direct_hocbf_qp, ref_lambda1, ref_lambda2,
-                a_max_mps2, reconfig_accel, v_axis_mps, draw_include_qp));
+                a_max_mps2, reconfig_accel, v_axis_mps, draw_include_qp,
+                disable_adaptive_deff, allow_emergency_fallback,
+                serial_reconfig, max_mission_override_s));
     }
     if (mode == "probe1_sci_reconfig_20261127") {
         const std::filesystem::path target_path = explicit_out.empty()

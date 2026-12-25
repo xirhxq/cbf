@@ -55,6 +55,7 @@ struct RouteBPipelinedConfig {
     double collision_lambda1 = 1.0;
     double collision_lambda2 = 1.0;
     bool fully_adaptive = false;
+    bool disable_adaptive_deff = false;
     double reference_lambda1 = 1.0;
     double reference_lambda2 = 1.0;
     double v_axis_mps = 25.0;
@@ -265,14 +266,15 @@ inline double computeVisibilityAwareCruiseSpeedCap(
         if (cos_out <= 0.05) continue;
         const double eps_sum = ei + (is_beacon ? 0.0 : est_eps.at(other));
         const double rho_sum = ri + (is_beacon ? 0.0 : est_rho.at(other));
-        const double h_lo = cfg.d_dep_m - eps_sum - d;
-        const double sin_arg = std::clamp(eps_sum / std::max(d, 100.0), 0.0, 0.95);
-        const double delta_dir = 2.0 * std::sin(0.5 * std::asin(sin_arg));
+        const double d_loc = cfg.d_dep_m;
+        const double d_up = d + eps_sum;
+        const double h_sq = (d_loc * d_loc - d_up * d_up) / (2.0 * d_loc);
         const double c_share = is_beacon ? 1.0 : 2.0;
-        const double numer =
-            (ref_l1 * ref_l2 * h_lo - c_share * std::sqrt(2.0) * cfg.a_max_mps2 * delta_dir) /
-                (ref_l1 + ref_l2) -
-            rho_sum;
+        const double rhs_sq =
+            (ref_l1 * ref_l2 * h_sq - c_share * std::sqrt(2.0) * cfg.a_max_mps2 * (eps_sum / d_loc)) /
+            (ref_l1 + ref_l2);
+        const double inv_scale = std::min(d_loc / std::max(d_up, 1.0), 10.0);
+        const double numer = rhs_sq * inv_scale - rho_sum;
         const double v_safe_ref = 0.70 * std::max(0.0, numer) / cos_out;
         min_v_safe = std::min(min_v_safe, v_safe_ref);
     }
@@ -976,7 +978,7 @@ public:
             const double seg_len = (leg.end - leg.start).norm();
             const Eigen::Vector2d tangent =
                 seg_len > 1.0e-9 ? ((leg.end - leg.start) / seg_len).eval() : Eigen::Vector2d(1.0, 0.0);
-            if (exec_cfg_.fully_adaptive) {
+            if (exec_cfg_.fully_adaptive && !exec_cfg_.disable_adaptive_deff) {
                 const double v_vis = route_b_exec_detail::computeVisibilityAwareCruiseSpeedCap(
                     nid, tangent, est_pos, est_eps, est_rho, source_tri_.beacons,
                     adapter_.supervisor().topology(), exec_cfg_);

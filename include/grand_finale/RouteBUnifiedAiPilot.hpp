@@ -77,6 +77,10 @@ struct UnifiedPilotMissionConfig {
     StaggeredFormationGeom formation_geom = StaggeredFormationGeom::SmoothC;
     bool fully_adaptive = true;
     bool direct_hocbf_qp = true;
+    bool disable_adaptive_deff = false;
+    bool allow_emergency_fallback = false;
+    bool serial_reconfig = false;
+    double max_mission_override_s = 0.0;
     double ref_lambda1 = 0.2;
     double ref_lambda2 = 1.0;
     double cone_margin_m = 25.0;
@@ -397,6 +401,7 @@ inline void buildPilotAdapterSetup(
     out_acfg.reference_lambda1 = mcfg.ref_lambda1;
     out_acfg.reference_lambda2 = mcfg.ref_lambda2;
     out_acfg.direct_hocbf_qp = mcfg.direct_hocbf_qp;
+    out_acfg.allow_emergency_fallback = mcfg.allow_emergency_fallback;
     out_acfg.reference_distance_m = mcfg.d_dep_m;
     out_acfg.add_reference_distance_m = mcfg.d_dep_m - 1.0;
     out_acfg.reference_uncertainty_m = 0.0;
@@ -462,6 +467,7 @@ inline UnifiedAiSearchConfig toSearchConfig(const UnifiedPilotMissionConfig& mcf
     scfg.ref_lambda2 = mcfg.ref_lambda2;
     scfg.cone_margin_m = mcfg.cone_margin_m;
     scfg.track_margin_m = mcfg.track_margin_m;
+    scfg.disable_adaptive_deff = mcfg.disable_adaptive_deff;
     return scfg;
 }
 
@@ -1088,9 +1094,12 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
     const std::size_t req_passes = (mcfg.required_passes > 0)
         ? mcfg.required_passes
         : std::max<std::size_t>(1, spec.required_passes);
-    const double effective_max_mission_s = (req_passes > 1)
+    double effective_max_mission_s = (req_passes > 1)
         ? std::max(spec.max_mission_s, 750.0 * static_cast<double>(req_passes))
         : spec.max_mission_s;
+    if (mcfg.max_mission_override_s > 0.0) {
+        effective_max_mission_s = std::max(effective_max_mission_s, mcfg.max_mission_override_s);
+    }
     const auto scfg = unified_pilot_detail::toSearchConfig(mcfg);
 
     json base_settings;
@@ -1137,6 +1146,42 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
     route_b_mission_detail::StageSpeedCollector prefix_speed_col;
     unified_pilot_detail::OnboardTimingAndCommCollector prefix_timing_col(
         scen.mobile_ids.size(), mcfg.dt_s, mcfg.estimator_mode);
+    struct GammaTelemetryCollector {
+        std::vector<double> samples;
+        double min_gamma = std::numeric_limits<double>::infinity();
+        std::size_t neg_count = 0;
+        std::size_t emergency_count = 0;
+        std::optional<double> first_neg_t;
+        void observe(const GrandFinaleSwarmStep& st, double t_s) {
+            for (double g : st.per_uav_gamma_star) {
+                samples.push_back(g);
+                if (g < min_gamma) min_gamma = g;
+            }
+            if (st.step_gamma_negative_count > 0) {
+                neg_count += st.step_gamma_negative_count;
+                if (!first_neg_t.has_value()) first_neg_t = t_s;
+            }
+            emergency_count += st.step_emergency_fallback_count;
+        }
+        void applyTo(RouteBMissionArmResult& arm) const {
+            arm.gamma_star_samples = samples.size();
+            arm.gamma_negative_samples = neg_count;
+            arm.emergency_fallback_count = emergency_count;
+            arm.first_negative_gamma_time_s = first_neg_t;
+            if (!samples.empty()) {
+                arm.min_gamma_star_mps2 = min_gamma;
+                std::vector<double> s = samples;
+                std::sort(s.begin(), s.end());
+                const std::size_t p05_i = std::min(
+                    s.size() - 1,
+                    static_cast<std::size_t>(std::floor(0.05 * static_cast<double>(s.size() - 1))));
+                const std::size_t p50_i = s.size() / 2;
+                arm.p05_gamma_star_mps2 = s[p05_i];
+                arm.median_gamma_star_mps2 = s[p50_i];
+            }
+        }
+    };
+    GammaTelemetryCollector prefix_gamma_col;
     RouteBClosedLoopAuditor prefix_auditor(
         scen.mobile_ids, scen.fixed_positions, mcfg.d_safe_m, mcfg.d_dep_m, mcfg.v_axis_mps,
         3.0, UncertaintyScaleMode::TraceRoot, mcfg.dt_s);
@@ -1224,6 +1269,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
         const double guid_wall_s = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - guid_t0).count();
         const auto step = adapter_prefix.stepWithNominalAndYawRates(nom, yaw);
+        prefix_gamma_col.observe(step, static_cast<double>(tick + 1) * mcfg.dt_s);
         if (!step.advanced) {
             prefix_abort = "prefix_aborted:" +
                 unified_pilot_detail::formatStepAbortDiagnostic(step, swarm_prefix, spec.initial_tri);
@@ -1407,6 +1453,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
         }
         route_b_mission_detail::StageSpeedCollector stay_speed_col;
         auto stay_timing_col = prefix_timing_col;
+        auto stay_gamma_col = prefix_gamma_col;
         RouteBClosedLoopAuditor auditor = prefix_auditor;
         UnifiedAiSearchPolicy stay_policy = prefix_policy;
         auto stay_draw = prefix_draw;
@@ -1427,6 +1474,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
                 const double guid_wall_s = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - guid_t0).count();
                 const auto step = adapter_stay.stepWithNominalAndYawRates(nom, yaw);
+                stay_gamma_col.observe(step, t_s);
                 if (!step.advanced) {
                     out.stay.status_reason = "stay_aborted:" +
                         unified_pilot_detail::formatStepAbortDiagnostic(step, swarm_stay, spec.initial_tri);
@@ -1502,6 +1550,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
         out.stay.false_certified_count =
             stay_acc_false_cert + adapter_stay.coverage().falseCertifiedCount();
         out.stay.certified_subset_of_truth = (out.stay.false_certified_count == 0);
+        stay_gamma_col.applyTo(out.stay);
         out.stay.audit = auditor.summarize();
         out.stay.speed_stats.search = stay_speed_col.summarize();
         out.stay.onboard_timing_and_comm = stay_timing_col.summarize();
@@ -1552,6 +1601,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
         route_b_mission_detail::StageSpeedCollector reconfig_speed_col;
         route_b_mission_detail::StageSpeedCollector post_speed_col;
         auto sw_timing_col = prefix_timing_col;
+        auto sw_gamma_col = prefix_gamma_col;
         RouteBClosedLoopAuditor auditor = prefix_auditor;
         UnifiedAiSearchPolicy entry_policy = prefix_policy;
         entry_policy.setReturnToNominalMode(true);
@@ -1567,7 +1617,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
         }
 
         RouteBPipelinedConfig pipe_cfg;
-        pipe_cfg.serial_mode = false;
+        pipe_cfg.serial_mode = mcfg.serial_reconfig;
         pipe_cfg.dt_s = mcfg.dt_s;
         pipe_cfg.v_cruise_mps = mcfg.v_axis_mps;
         pipe_cfg.accel_mps2 = mcfg.accel_mps2;
@@ -1579,6 +1629,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
         pipe_cfg.collision_lambda1 = mcfg.collision_lambda1;
         pipe_cfg.collision_lambda2 = mcfg.collision_lambda2;
         pipe_cfg.fully_adaptive = mcfg.fully_adaptive;
+        pipe_cfg.disable_adaptive_deff = mcfg.disable_adaptive_deff;
         pipe_cfg.reference_lambda1 = mcfg.ref_lambda1;
         pipe_cfg.reference_lambda2 = mcfg.ref_lambda2;
         pipe_cfg.v_axis_mps = mcfg.v_axis_mps;
@@ -1664,6 +1715,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
                     const double guid_wall_s = std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - guid_t0).count();
                     const auto step = adapter_sw.stepWithNominalAndYawRates(nom, yaw);
+                    sw_gamma_col.observe(step, t_s);
                     if (!step.advanced) {
                         out.switch_arm.status_reason = "entry_aborted:" +
                             unified_pilot_detail::formatStepAbortDiagnostic(step, swarm_sw, spec.initial_tri);
@@ -1706,6 +1758,9 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
                     const double yaw_wall_s = std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - yaw_t0).count();
                     const bool done = pipe_session->stepOnce(&yaw);
+                    if (!done) {
+                        sw_gamma_col.observe(pipe_session->lastStepMetrics(), t_s);
+                    }
                     reconfig_speed_col.observe(swarm_sw);
                     if (pipe_session->finished() && !pipe_session->completed()) {
                         out.switch_arm.status_reason = "reconfig_failed:" + pipe_session->reason();
@@ -1736,6 +1791,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
                         out.switch_arm.static_parent_violations = pipe_session->staticParentViolations();
                         out.switch_arm.dag_violations = pipe_session->dagViolations();
                         out.switch_arm.total_mbb_swaps = pipe_session->totalMbbSwaps();
+                        out.switch_arm.max_concurrent_moving = pipe_session->maxConcurrentMoving();
                         post_policy.emplace(resolved_target, scfg);
                         post_policy->preinitializeGrid(adapter_sw.coverage().certifiedGrid());
                         sweep_last_progress_t_s = t_s;
@@ -1775,6 +1831,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
                     const double guid_wall_s = std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - guid_t0).count();
                     const auto step = adapter_sw.stepWithNominalAndYawRates(nom, yaw);
+                    sw_gamma_col.observe(step, t_s);
                     if (!step.advanced) {
                         out.switch_arm.status_reason = "post_sweep_aborted:" +
                             unified_pilot_detail::formatStepAbortDiagnostic(step, swarm_sw, resolved_target);
@@ -1842,6 +1899,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
             out.switch_arm.static_parent_violations = pipe_session->staticParentViolations();
             out.switch_arm.dag_violations = pipe_session->dagViolations();
             out.switch_arm.total_mbb_swaps = pipe_session->totalMbbSwaps();
+            out.switch_arm.max_concurrent_moving = pipe_session->maxConcurrentMoving();
         }
         out.switch_arm.final_truth_coverage = adapter_sw.coverage().truthFraction();
         out.switch_arm.final_certified_coverage = adapter_sw.coverage().certifiedFraction();
@@ -1865,6 +1923,7 @@ inline UnifiedPilotComparison runUnifiedAiPilotMissionWithSpec(
             out.switch_arm.estimator_wall_mean_ms = 1000.0 * (sum / static_cast<double>(sw_est_samples_s.size()));
             out.switch_arm.estimator_wall_p99_ms = 1000.0 * sw_est_samples_s[p99_i];
         }
+        sw_gamma_col.applyTo(out.switch_arm);
         out.switch_arm.audit = auditor.summarize();
         out.switch_arm.onboard_timing_and_comm = sw_timing_col.summarize();
         out.switch_arm.speed_stats.entry = entry_speed_col.summarize();

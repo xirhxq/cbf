@@ -1,0 +1,26 @@
+archive_branch: archive/thesis-ch5-sq-20261222
+base_commit: GrandFinale2027/cbf@02ec38a622476736f434b366d9d2af5fee613866
+source_origin: /Users/xirhxq/.gemini/antigravity/brain/5e337059-023b-42a8-bd07-a1e55368c1f1/scratch/ch5-sq-unification-20261222/cbf_sq
+archived_at: 2026-12-25 (preserving unmodified 2026-12-22 source bytes across 7 modified files; git diff --stat: 7 files changed, 360 insertions(+), 92 deletions(-))
+link_seed: 20261123
+gf_g3_x_gz_offset_m: -1400.0 (env X_GZ_OFFSET in run_on_tbg_ch5_lee.sh / ch5_gf_ros_node_lee.py; absent from GF-G3/summary.json)
+binary_lineage_20261222:
+  - smoke_small_belt_nominal.json (1, uncached): binary_sha256=2005f20a81dd... build_type=Debug src_sha256=ca5f5a5c632e... (overwritten)
+  - conf_{small,super,deep}_{,degraded_}sci.json (6) + ablation_no_deff/* (5) + test_deep_{nom,deg}_suff.json (2): binary_sha256=c9c5464dbee5... build_type=Debug src_sha256=839ac430bc53... (overwritten)
+  - conf_parallel_2x12_6x4_{p1,p3}_{,degraded_}sci.json (4) + diag_timing/*.json (3, uncached): binary_sha256=e5ff54afe2f0... build_type=Release src_sha256=71572df509de... (overwritten)
+  - baselines_serial_dekf/*.json (12): binary_sha256=f19945341635831c4dafa2e4d309b9227e4cc81573d1ddb44c65dc2be1f34f2b build_type=Release src_sha256=5eabb8790f4b... (live binary in scratch/cbf_sq/build/GrandFinaleRouteBRunner)
+warnings:
+  - All 2026-12-22 JSONs have provenance.cbf_head=null (cbf_sq was non-Git).
+  - JSON provenance constants (4.0 / 25.0 / "4D Interim-Master D-EKF" / dirty=false) are stale hardcoded values; read unified_config instead.
+  - Debug vs Release inflates est_p99 by 6.8x-9.1x; chapter5.tex:525 timing values came from uncached diag_timing/ mixing stay and switch arms.
+  - gazebo_src/cbf_vendor contains 6 headers copied at 2026-12-22 14:37 (prior to 14:51, 15:09, and 16:41 edits).
+  - RouteBUnifiedAiSearch.hpp:886,1546 omits r_c = 5*sqrt(2) ~= 7.0711 m subtracted by CertifiedCoverageTracker.hpp:50.
+  - Comparing conf_* vs pipe_* and diag_timing vs pipe_*: 0 non-timing switch.* diffs (pipe stay.*=0 because stay was skipped).
+modified_files_sha256:
+2a5697c694430b8d9335f71950b13850bf1d4b07dc6b9b5197e48267e1e01784  include/grand_finale/GrandFinaleSwarmAdapter.hpp
+ca8f3fbb2345ca5a511cd7a8798c637cf5ca29c6736c13f1108cf0c4624f8e10  include/grand_finale/RouteBMissionRunner.hpp
+7bb23ee870bdd1156dfef2410dc66378c32685c0a5c075995e0a9dbbe1c4f0f9  include/grand_finale/RouteBPipelinedExecutor.hpp
+594f71a8df7ebd18088086c68b02e28b5c1f317753ecde311e2fc2a055837f82  include/grand_finale/RouteBUnifiedAiPilot.hpp
+609b652d121f9cab45a3e801e7bf0abe2af17e7c5ba109db3c89c7ea2f0cf54f  include/grand_finale/RouteBUnifiedAiSearch.hpp
+9dfd08a0bc7f160b0f7296fd72a077ed833058ce5f8d56ee275d576d8cb26fee  include/grand_finale/SnapshotRobustPairRow.hpp
+86ab929b9b03d65f61a5888c9d275c86038321a7a55474c18baa8374090445a7  src/GrandFinaleRouteBRunner.cpp

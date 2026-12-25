@@ -189,10 +189,18 @@ struct RouteBMissionArmResult {
     std::size_t static_parent_violations = 0;
     std::size_t dag_violations = 0;
     std::size_t total_mbb_swaps = 0;
+    std::size_t max_concurrent_moving = 0;
     double estimator_wall_mean_ms = 0.0;
     double estimator_wall_p99_ms = 0.0;
     std::size_t estimator_wall_samples = 0;
     RouteBOnboardTimingAndCommSummary onboard_timing_and_comm;
+    double min_gamma_star_mps2 = std::numeric_limits<double>::infinity();
+    double p05_gamma_star_mps2 = std::numeric_limits<double>::quiet_NaN();
+    double median_gamma_star_mps2 = std::numeric_limits<double>::quiet_NaN();
+    std::size_t gamma_star_samples = 0;
+    std::size_t gamma_negative_samples = 0;
+    std::size_t emergency_fallback_count = 0;
+    std::optional<double> first_negative_gamma_time_s;
     RouteBClosedLoopAuditSummary audit;
     RouteBMissionSpeedStats speed_stats;
     std::vector<RouteBCoverageSample> coverage_curve;
